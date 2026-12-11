@@ -182,18 +182,94 @@ static uint64_t propertyUInt(const BitPropVariant& v) {
     if(v.isUInt16()) return v.getUInt16();
     return 0;
 }
+struct MagicExpectation {
+    size_t offset=0;
+    const char* bytes=nullptr;
+    size_t len=0;
+};
+static std::optional<MagicExpectation> expectedMagicForPath(const std::wstring& rawPath){
+    auto p=lower(rawPath);
+    auto dot=p.rfind(L'.');
+    std::wstring ext=(dot!=std::wstring::npos)?p.substr(dot):L"";
+    // Handle anti-ban CJK noise inside .7z.删除文字001 / .7z.001
+    if(p.find(L".7z.")!=std::wstring::npos&&ext.find(L"001")!=std::wstring::npos)return MagicExpectation{0,"7z\xBC\xAF\x27\x1C",6};
+    if(ext==L".7z")return MagicExpectation{0,"7z\xBC\xAF\x27\x1C",6};
+    if(ext==L".zip"||ext==L".zipx")return MagicExpectation{0,"PK\x03\x04",4};
+    if(ext==L".rar")return MagicExpectation{0,"Rar!\x1A\x07",6};
+    if(ext==L".png")return MagicExpectation{0,"\x89PNG\r\n\x1A\n",8};
+    if(ext==L".jpg"||ext==L".jpeg")return MagicExpectation{0,"\xFF\xD8\xFF",3};
+    if(ext==L".pdf")return MagicExpectation{0,"%PDF-",5};
+    if(ext==L".mp4"||ext==L".mov"||ext==L".m4v")return MagicExpectation{4,"ftyp",4};
+    if(ext==L".gz"||ext==L".tgz")return MagicExpectation{0,"\x1F\x8B",2};
+    if(ext==L".zst")return MagicExpectation{0,"\x28\xB5\x2F\xFD",4};
+    if(ext==L".xz"||ext==L".txz")return MagicExpectation{0,"\xFD""7zXZ\0",6};
+    if(ext==L".bz2"||ext==L".tbz2")return MagicExpectation{0,"BZh",3};
+    if(ext==L".exe"||ext==L".dll")return MagicExpectation{0,"MZ",2};
+    return {};
+}
+class PrefixCaptureBuf final : public std::streambuf {
+public:
+    unsigned char buf[64]{};
+    size_t captured=0;
+    size_t limit=64;
+protected:
+    std::streamsize xsputn(const char* s,std::streamsize n) override {
+        if(n<=0)return 0;
+        if(captured<limit){
+            size_t take=std::min<size_t>(size_t(n),limit-captured);
+            std::memcpy(buf+captured,s,take);
+            captured+=take;
+        }
+        return captured>=limit?0:n;
+    }
+    int_type overflow(int_type ch) override {
+        if(ch==traits_type::eof())return traits_type::eof();
+        if(captured<limit)buf[captured++]=static_cast<unsigned char>(ch);
+        return captured>=limit?traits_type::eof():ch;
+    }
+};
+static bool probeEncryptedItem(BitArchiveReader& reader,uint32_t itemIndex){
+    uint64_t sz=propertyUInt(reader.itemProperty(itemIndex,BitProperty::Size));
+    if(sz<=16ull*1024*1024){
+        reader.testItem(itemIndex);
+        return true;
+    }
+    auto path=reader.itemProperty(itemIndex,BitProperty::Path).getString();
+    auto magic=expectedMagicForPath(path);
+    if(!magic){
+        reader.testItem(itemIndex);
+        return true;
+    }
+    PrefixCaptureBuf cap;
+    cap.limit=std::max<size_t>(32,magic->offset+magic->len);
+    std::ostream os(&cap);
+    try{
+        reader.extractTo(os,itemIndex);
+    }catch(const BitException&){
+        if(cap.captured<magic->offset+magic->len)throw;
+    }
+    return cap.captured>=magic->offset+magic->len&&std::memcmp(cap.buf+magic->offset,magic->bytes,magic->len)==0;
+}
 static std::optional<uint32_t> encryptedProbe(const BitArchiveReader& reader) {
-    std::optional<uint32_t> best,empty;
-    uint64_t cost=UINT64_MAX;
+    std::optional<uint32_t> best,bestMagic,empty;
+    uint64_t cost=UINT64_MAX,magicCost=UINT64_MAX;
     bool solid=false; auto solidProp=reader.archiveProperty(BitProperty::Solid);
     if(solidProp.isBool()) solid=solidProp.getBool();
     for(uint32_t i=0;i<reader.itemsCount();++i) {
         if(reader.isItemFolder(i)||!reader.isItemEncrypted(i)) continue;
         auto size=propertyUInt(reader.itemProperty(i,BitProperty::Size));
         if(!size){if(!empty)empty=i;continue;} // Prefer actual data; keep an empty-only archive verifiable.
-        if(solid) return i;
+        if(size>16ull*1024*1024){
+            auto pack=propertyUInt(reader.itemProperty(i,BitProperty::PackSize));
+            if(pack>0&&expectedMagicForPath(reader.itemProperty(i,BitProperty::Path).getString())){
+                if(!bestMagic||size<magicCost){bestMagic=i;magicCost=size;}
+            }
+        }
+        if(solid&&!best){best=i;cost=size;if(size<=16ull*1024*1024)return i;continue;}
         if(!best||size<cost) {best=i;cost=size;}
     }
+    if(best&&cost<=16ull*1024*1024)return best;
+    if(bestMagic)return bestMagic;
     return best?best:empty;
 }
 static uint64_t missingSevenZipBytes(const Input& input) {
@@ -260,7 +336,7 @@ static std::unique_ptr<Opened> selectArchive(Bit7zLibrary& lib,const Input& raw,
                             if(candidate.value.empty()){result.status=L"password_required";auto size=reader.itemProperty(*probe,BitProperty::Size);priorityAllowed=kind==L"zip"&&(size.isUInt32()||size.isUInt64())&&propertyUInt(size)<=1024*1024;continue;}
                             if(!counted){++result.attempts;counted=true;}
                             setCallbacks(reader,progress,L"快速验证密码");
-                            if(usablePasswords>1||forceBodyVerify){reader.testItem(*probe);verifiedBody=true;}
+                            if(usablePasswords>1||forceBodyVerify){if(!probeEncryptedItem(reader,*probe)){result.status=L"password_required";continue;}verifiedBody=true;}
                         }
                         result.encrypted=probe.has_value()||encryptedHeader;
                         result.type=type; result.offset=input.offset; result.apate=input.apate;
@@ -346,7 +422,7 @@ static std::unique_ptr<Opened> selectArchive(Bit7zLibrary& lib,const Input& raw,
                                 auto cprobe=encryptedProbe(candReader);
                                 if(cprobe&&!encryptedHeader){
                                     candReader.setProgressCallback([&](uint64_t){return !found.load(std::memory_order_relaxed)&&!cancel.load(std::memory_order_relaxed);});
-                                    candReader.testItem(*cprobe);
+                                    if(!probeEncryptedItem(candReader,*cprobe)){done.fetch_add(1,std::memory_order_relaxed);continue;}
                                 }
                                 std::scoped_lock lock(matchMutex);
                                 if(!found.exchange(true,std::memory_order_acq_rel)){

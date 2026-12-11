@@ -32,8 +32,8 @@
   ],
   "total_bytes": 6579385,
   "zip_name": "TUnpack-1.0.0-windows-x64.zip",
-  "zip_bytes": 3046838,
-  "sha256": "b7302ef2f684b9ef20809b5d52e30ae8ad8360b40f580c53fedfce3d30a2ee3e",
+  "zip_bytes": 3047891,
+  "sha256": "4f73bdfdd5908c72a8366bb4b940ba23addbe3ef1e71770a4b606ae127b9494a",
   "resource_check": "PASS TUnpack brand metadata and nine native ICO sizes; no window created",
   "zip_crc_check": true,
   "published": false

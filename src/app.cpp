@@ -67,7 +67,7 @@ unsigned animIntervalMs=16;
 std::map<HWND,float> btnHoverAnim;
 HWND hoveredBtn=nullptr;
 int hoveredRow=-1;
-RECT customProgressRect{},listCardRect{},inspectorCardRect{},drawerCardRect{};
+RECT customProgressRect{},listCardRect{},telemetryCardRect{},inspectorCardRect{},drawerCardRect{};
 HIMAGELIST rowHeightList=nullptr;
 Counts cachedCounts{};
 ITaskbarList3* taskbarList=nullptr;
@@ -375,11 +375,14 @@ void layout(){
  SCROLLINFO vertical{sizeof(vertical),SIF_RANGE|SIF_PAGE|SIF_POS,0,canvas.height-1,UINT(viewH),scrollY,0};SetScrollInfo(window,SB_VERT,&vertical,TRUE);
  scrollX=GetScrollPos(window,SB_HORZ);scrollY=GetScrollPos(window,SB_VERT);
  auto l=currentLayout();
+ HDWP hdwp=BeginDeferWindowPos(40);
  auto placeHwnd=[&](HWND target,int x,int y,int w,int h){
   if(!target)return;
   auto b=pixelBox({x,y,w,h},dpi,scrollX,scrollY);
-  SetWindowPos(target,nullptr,b.x,b.y,b.width,b.height,SWP_NOZORDER|SWP_NOACTIVATE);
+  if(hdwp)hdwp=DeferWindowPos(hdwp,target,nullptr,b.x,b.y,b.width,b.height,SWP_NOZORDER|SWP_NOACTIVATE);
+  if(!hdwp)SetWindowPos(target,nullptr,b.x,b.y,b.width,b.height,SWP_NOZORDER|SWP_NOACTIVATE);
  };
+ auto flushDefer=[&]{if(hdwp){EndDeferWindowPos(hdwp);hdwp=nullptr;}};
  auto showCtrl=[&](int id,bool vis){if(auto t=GetDlgItem(window,id))ShowWindow(t,vis?SW_SHOW:SW_HIDE);};
 
  if(currentPage==Page::Queue){
@@ -398,7 +401,7 @@ void layout(){
   int drawerH=dualCol?int(std::round(218.0f*drawerAnim)):0;
   bool showQuickClear=hasItems&&cachedCounts.done>0&&!running;
   LayoutKey key{w,h,scrollX,scrollY,drawerH,dpi,currentPage,hasItems,searchOpen,showQuickClear,running,repairVis,sel.size()};
-  if(layoutKeyValid&&key==lastLayoutKey){layingOut=false;return;}
+  if(layoutKeyValid&&key==lastLayoutKey){flushDefer();layingOut=false;return;}
   bool sizeOrPageChanged=!layoutKeyValid||lastLayoutKey.w!=w||lastLayoutKey.h!=h||lastLayoutKey.dpi!=dpi||lastLayoutKey.page!=currentPage||lastLayoutKey.hasItems!=hasItems;
   lastLayoutKey=key;layoutKeyValid=true;
 
@@ -436,7 +439,7 @@ void layout(){
    ly+=42;
   }
 
-  int dropH=hasItems?68:std::max(180,bodyBottom-ly-54);
+  int dropH=hasItems?68:std::max(160,bodyBottom-ly-108);
   showCtrl(DropZone,true);
   placeHwnd(GetDlgItem(window,DropZone),leftX,ly,leftW,dropH);
   ly+=dropH+12;
@@ -455,16 +458,24 @@ void layout(){
    listCardRect={};
   }
 
-  // === RIGHT COLUMN: Task Inspector Card + Animated Options Card ===
+  // === RIGHT COLUMN (Always-Visible Telemetry Dashboard + Task Inspector + Instant Options Card) ===
+  int teleH=96;
+  int teleGap=12;
   int drawerGap=(drawerH>4)?12:0;
-  int inspTop=topY;
-  int inspH=dualCol?std::max(140,bodyBottom-inspTop-drawerH-drawerGap):0;
+  int inspTop=topY+(dualCol?(teleH+teleGap):0);
+  int inspH=dualCol?std::max(120,bodyBottom-inspTop-drawerH-drawerGap):0;
   int drawerTop=bodyBottom-drawerH;
 
   if(dualCol){
+   auto tb=pixelBox({rightX,topY,rightW,teleH},dpi,scrollX,scrollY);
+   telemetryCardRect={tb.x,tb.y,tb.right(),tb.bottom()};
    auto ib=pixelBox({rightX,inspTop,rightW,inspH},dpi,scrollX,scrollY);
    inspectorCardRect={ib.x,ib.y,ib.right(),ib.bottom()};
-  }else inspectorCardRect={};
+  }else{
+   auto tb=pixelBox({leftX,bodyBottom-92,leftW,92},dpi,scrollX,scrollY);
+   telemetryCardRect={tb.x,tb.y,tb.right(),tb.bottom()};
+   inspectorCardRect={};
+  }
 
   // Inspector inner controls (borderless TaskDetails + clean 2-column action pills)
   bool showCtx=dualCol&&hasItems&&hasSel;
@@ -508,8 +519,8 @@ void layout(){
    placeHwnd(GetDlgItem(window,Remove),rightX+pad+halfW+btnGap,rowY,halfW,btnH);
   }
 
-  // Collapsible Options Card in Right Column (smooth 60fps slide)
-  bool showDrawerControls=dualCol&&optsOpen&&drawerAnim>0.65f;
+  // Options Card in Right Column (instant zero-stutter toggle)
+  bool showDrawerControls=dualCol&&optsOpen;
   for(int id:{int(DirectoryLabel),int(Directory),int(Choose),int(Reset),int(Nested),int(Recycle),int(Deep),int(BatchLabel),int(BatchPassword)})showCtrl(id,showDrawerControls);
   if(dualCol&&drawerH>4){
    auto db=pixelBox({rightX,drawerTop,rightW,drawerH},dpi,scrollX,scrollY);
@@ -548,14 +559,16 @@ void layout(){
   placeHwnd(status,28,footerTop+34,std::max(120,textRight-28),18);
   auto pb=pixelBox({28,footerTop+58,std::max(120,textRight-28),6},dpi,scrollX,scrollY);
   customProgressRect={pb.x,pb.y,pb.right(),pb.bottom()};
+  flushDefer();
   if(sizeOrPageChanged)fitTable(list,Page::Queue);
-  InvalidateRect(window,nullptr,FALSE);layingOut=false;return;
+  flushDefer();
+ InvalidateRect(window,nullptr,FALSE);layingOut=false;return;
  }else if(currentPage==Page::Passwords){
   layoutKeyValid=false;
   // Modern Dual-Column Password Book
   int w=l.width,h=l.height;
   showCtrl(IdToggleOptions,false);showCtrl(IdToggleSearch,false);showCtrl(IdQuickClearDone,false);
-  drawerCardRect={};customProgressRect={};
+  telemetryCardRect={};drawerCardRect={};customProgressRect={};
   placeHwnd(GetDlgItem(window,QueueTab),248,26,96,34);
   placeHwnd(GetDlgItem(window,PasswordTab),350,26,88,34);
   int gutter=16;
@@ -585,7 +598,7 @@ void layout(){
  }else{
   layoutKeyValid=false;
   showCtrl(IdToggleOptions,false);showCtrl(IdToggleSearch,false);showCtrl(IdQuickClearDone,false);
-  listCardRect={};inspectorCardRect={};drawerCardRect={};customProgressRect={};
+  listCardRect={};telemetryCardRect={};inspectorCardRect={};drawerCardRect={};customProgressRect={};
   auto batch=BeginDeferWindowPos(int(l.boxes.size()));
   auto place=[&](auto move){for(size_t i=0;i<l.boxes.size();++i){const auto& box=l.boxes[i];auto id=Id(int(Add)+int(i));auto target=GetDlgItem(window,id);if(!target||!box.width)continue;auto pixels=pixelBox(box,dpi,scrollX,scrollY);if(id==QueueFilter)pixels.height=px(220);if(!move(target,pixels))return false;}return true;};
   bool queued=batch&&place([&](HWND target,const Box& box){batch=DeferWindowPos(batch,target,nullptr,box.x,box.y,box.width,box.height,SWP_NOZORDER|SWP_NOACTIVATE);return batch!=nullptr;});
@@ -594,6 +607,7 @@ void layout(){
   placeHwnd(GetDlgItem(window,PasswordTab),350,26,88,34);
   fitTable(volumeList,Page::Volumes);
  }
+ flushDefer();
  InvalidateRect(window,nullptr,FALSE);layingOut=false;
 }
 void scrollView(int bar,int value){workspaceChanged();SCROLLINFO info{sizeof(info),SIF_POS};info.nPos=value;SetScrollInfo(window,bar,&info,TRUE);if(bar==SB_VERT)scrollY=GetScrollPos(window,bar);else scrollX=GetScrollPos(window,bar);layout();InvalidateRect(window,nullptr,FALSE);}
@@ -660,14 +674,8 @@ void tickAnimations(){
   needFast=true;
  }
 
- // 3. Smooth 60fps Options Drawer slide animation
- float drawerTarget=showOptionsDrawer?1.0f:0.0f;
- if(std::fabs(drawerAnim-drawerTarget)>0.008f){
-  drawerAnim+=(drawerTarget-drawerAnim)*0.28f;
-  if(std::fabs(drawerAnim-drawerTarget)<=0.008f)drawerAnim=drawerTarget;
-  layout();
-  needFast=true;
- }
+ // 3. Options Drawer stays instant (1-frame atomic DeferWindowPos = zero Win32 jank)
+ drawerAnim=showOptionsDrawer?1.0f:0.0f;
 
  // 4. Spring-smoothed progress bar + shimmer + completion pulse (dirty-rect only!)
  bool progDirty=false;
@@ -810,7 +818,10 @@ void refresh(uint64_t select){
  }else{
   // Fast zero-stutter progress-only tick: NEVER relayout or fitTable!
   updatePhaseCaption();
-  if(currentPage==Page::Queue&&inspectorCardRect.right>inspectorCardRect.left)InvalidateRect(window,&inspectorCardRect,FALSE);
+  if(currentPage==Page::Queue){
+   if(telemetryCardRect.right>telemetryCardRect.left)InvalidateRect(window,&telemetryCardRect,FALSE);
+   if(inspectorCardRect.right>inspectorCardRect.left)InvalidateRect(window,&inspectorCardRect,FALSE);
+  }
  }
  if(select&&GetFocus()==list)revealFocus();
 }
@@ -1080,20 +1091,57 @@ void paint(){
    std::wstring summary=L"共 "+std::to_wstring(total)+L" 项 · "+countSummary(counts);
    if(!taskView.unfiltered())summary=L"显示 "+std::to_wstring(rows.size())+L" / "+std::to_wstring(total)+L" 项 · "+countSummary(counts);
    write(28,summaryY,std::max(120,leftW-104),22,summary,smallFont,ColInkSoft);
-  }else{
-   // Empty-queue lifetime telemetry pill below DropZone
-   int barY=h-78-44;
-   std::wstring life=L"历史看板 · 总解压量 "+formatBytes(liveTotalBytes())+L" · 总时长 "+formatDuration(liveTotalMs())+L" · 累计完成 "+std::to_wstring(telemetry.totalCompletedTasks)+L" 项";
-   if(telemetry.totalExtractMs>=1000)life+=L" · 均速 "+formatSpeed(telemetry.totalExtractedBytes*1000/telemetry.totalExtractMs);
-   write(28,barY,w-56,28,life,smallFont,ColInkSoft,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
   }
-  // Elevated rounded white ceramic card frames (Left Queue + Right Inspector + Options)
+  // Elevated rounded white ceramic card frames (Left Queue + Always-Visible Telemetry Card + Inspector + Options)
   drawCard(listCardRect,12);
+  drawCard(telemetryCardRect,12);
   drawCard(inspectorCardRect,12);
   drawCard(drawerCardRect,12);
 
-  // Right Column: Swiss-Industrial Task Inspector / Telemetry Dashboard Overview
+  // === ALWAYS-VISIBLE Telemetry Dashboard Card (总解压量 · 总时长 · 实时/历史均速) ===
   RECT tmpHit{};
+  if(telemetryCardRect.right>telemetryCardRect.left&&telemetryCardRect.bottom>telemetryCardRect.top&&IntersectRect(&tmpHit,&paintRc,&telemetryCardRect)){
+   RECT tr=telemetryCardRect;
+   int pad=px(14);
+   int tx=tr.left+pad,ty=tr.top+px(9),tw=std::max(1,int(tr.right-tr.left)-pad*2);
+   auto of=SelectObject(dc,smallFont);
+   RECT hdrL{tx,ty,tx+tw/2,ty+px(18)};
+   SetTextColor(dc,ColInk);SelectObject(dc,boldFont);
+   DrawTextW(dc,L"解压看板",-1,&hdrL,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+   RECT hdrR{tx+tw/2,ty,tx+tw,ty+px(18)};
+   SetTextColor(dc,ColInkSoft);SelectObject(dc,smallFont);
+   std::wstring cntStr=L"累计 "+std::to_wstring(telemetry.totalCompletedTasks)+L" 项 · "+std::to_wstring(telemetry.totalArchives)+L" 包";
+   DrawTextW(dc,cntStr.c_str(),-1,&hdrR,DT_RIGHT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+
+   uint64_t totB=liveTotalBytes(),totMs=liveTotalMs();
+   uint64_t avgBps=totMs>=1000?(totB*1000/totMs):0;
+   uint64_t showSpd=running?liveSpeedBps:avgBps;
+   int gap=px(8),cols=3,colW=(tw-gap*(cols-1))/cols;
+   int mTop=ty+px(23),mBot=tr.bottom-px(10);
+   struct DashCol{const wchar_t* lbl;std::wstring val;COLORREF col;HBRUSH bg;};
+   std::array<DashCol,3> dcols{{
+    {L"总解压量",formatBytes(totB),ColOrangePress,gdi.orangeWash},
+    {L"总时长",formatDuration(totMs),ColInk,gdi.canvas},
+    {running?L"实时速率":L"历史均速",formatSpeed(showSpd),running?ColOrange:ColEmerald,gdi.canvas}
+   }};
+   auto np=GetStockObject(NULL_PEN);
+   for(int i=0;i<cols;++i){
+    RECT cr{tx+i*(colW+gap),mTop,tx+i*(colW+gap)+colW,mBot};
+    auto ob=SelectObject(dc,dcols[size_t(i)].bg);auto op=SelectObject(dc,np);
+    RoundRect(dc,cr.left,cr.top,cr.right,cr.bottom,px(8),px(8));
+    SelectObject(dc,ob);SelectObject(dc,op);
+    int mid=(cr.top+cr.bottom)/2;
+    RECT vr{cr.left+px(6),cr.top+px(5),cr.right-px(6),mid+px(4)};
+    SelectObject(dc,boldFont);SetTextColor(dc,dcols[size_t(i)].col);
+    DrawTextW(dc,dcols[size_t(i)].val.c_str(),-1,&vr,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+    RECT lr{cr.left+px(4),mid+px(2),cr.right-px(4),cr.bottom-px(4)};
+    SelectObject(dc,smallFont);SetTextColor(dc,ColInkSoft);
+    DrawTextW(dc,dcols[size_t(i)].lbl,-1,&lr,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+   }
+   SelectObject(dc,of);
+  }
+
+  // Right Column: Swiss-Industrial Task Inspector / Queue Status Overview
   if(inspectorCardRect.right>inspectorCardRect.left&&inspectorCardRect.bottom>inspectorCardRect.top&&IntersectRect(&tmpHit,&paintRc,&inspectorCardRect)){
    RECT ir=inspectorCardRect;
    int pad=px(16);
@@ -1134,72 +1182,16 @@ void paint(){
     DrawTextW(dc,L"可通过下方按钮批量重试、暂缓、统一配置专用设置或从队列移除。",-1,&r2,DT_LEFT|DT_WORDBREAK);
     SelectObject(dc,of);
    }else{
-    // === Swiss Industrial Telemetry Dashboard + Queue Overview ===
+    // === Queue Status Overview Card (below Always-Visible Telemetry Dashboard) ===
     auto of=SelectObject(dc,boldFont);SetTextColor(dc,ColInk);
-    RECT r1{ix,iy,ix+iw,iy+px(24)};
-    DrawTextW(dc,L"解压看板 · 工作台概览",-1,&r1,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+    RECT r1{ix,iy,ix+iw,iy+px(22)};
+    DrawTextW(dc,L"当前队列状态",-1,&r1,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
     SelectObject(dc,smallFont);SetTextColor(dc,ColInkSoft);
-    RECT r2{ix,iy+px(25),ix+iw,iy+px(43)};
-    std::wstring subMeta=L"累计完成 "+std::to_wstring(telemetry.totalCompletedTasks)+L" 项 · "+std::to_wstring(telemetry.totalArchives)+L" 个归档";
-    DrawTextW(dc,subMeta.c_str(),-1,&r2,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+    RECT r2{ix,iy+px(22),ix+iw,iy+px(38)};
+    DrawTextW(dc,L"点选左侧任务查看完整路径与快捷操作",-1,&r2,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
 
     auto np=GetStockObject(NULL_PEN);
-    // Top Telemetry Hero Card: 总解压量 + 总时长 + 速率
-    int dashTop=iy+px(50),dashH=px(122);
-    if(dashTop+dashH<=ir.bottom-px(12)){
-     int halfGap=px(8),halfW=(iw-halfGap)/2,topTileH=px(60);
-     uint64_t totB=liveTotalBytes(),totMs=liveTotalMs();
-     uint64_t avgBps=totMs>=1000?(totB*1000/totMs):0;
-     uint64_t showSpd=running?liveSpeedBps:avgBps;
-     // Tile 1: 总解压量
-     RECT tVol{ix,dashTop,ix+halfW,dashTop+topTileH};
-     auto ob=SelectObject(dc,gdi.orangeWash);auto op=SelectObject(dc,np);
-     RoundRect(dc,tVol.left,tVol.top,tVol.right,tVol.bottom,px(10),px(10));
-     SelectObject(dc,ob);SelectObject(dc,op);
-     RECT vNum{tVol.left+px(10),tVol.top+px(8),tVol.right-px(8),tVol.top+px(34)};
-     SelectObject(dc,boldFont);SetTextColor(dc,ColOrangePress);
-     auto volStr=formatBytes(totB);
-     DrawTextW(dc,volStr.c_str(),-1,&vNum,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
-     RECT vLbl{tVol.left+px(10),tVol.top+px(35),tVol.right-px(8),tVol.bottom-px(6)};
-     SelectObject(dc,smallFont);SetTextColor(dc,ColInkSoft);
-     DrawTextW(dc,L"总解压量",-1,&vLbl,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
-
-     // Tile 2: 总时长
-     RECT tDur{ix+halfW+halfGap,dashTop,ix+iw,dashTop+topTileH};
-     ob=SelectObject(dc,gdi.canvas);op=SelectObject(dc,np);
-     RoundRect(dc,tDur.left,tDur.top,tDur.right,tDur.bottom,px(10),px(10));
-     SelectObject(dc,ob);SelectObject(dc,op);
-     RECT dNum{tDur.left+px(10),tDur.top+px(8),tDur.right-px(8),tDur.top+px(34)};
-     SelectObject(dc,boldFont);SetTextColor(dc,ColInk);
-     auto durStr=formatDuration(totMs);
-     DrawTextW(dc,durStr.c_str(),-1,&dNum,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
-     RECT dLbl{tDur.left+px(10),tDur.top+px(35),tDur.right-px(8),tDur.bottom-px(6)};
-     SelectObject(dc,smallFont);SetTextColor(dc,ColInkSoft);
-     DrawTextW(dc,L"总时长",-1,&dLbl,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
-
-     // Strip 3: 实时速率 / 历史均速 & 峰值速率
-     RECT tSpd{ix,dashTop+topTileH+px(8),ix+iw,dashTop+dashH};
-     ob=SelectObject(dc,gdi.canvas);op=SelectObject(dc,np);
-     RoundRect(dc,tSpd.left,tSpd.top,tSpd.right,tSpd.bottom,px(10),px(10));
-     SelectObject(dc,ob);SelectObject(dc,op);
-     RECT sLeft{tSpd.left+px(12),tSpd.top+px(8),tSpd.left+iw/2,tSpd.top+px(30)};
-     SelectObject(dc,boldFont);SetTextColor(dc,running?ColOrange:ColEmerald);
-     auto spdStr=formatSpeed(showSpd);
-     DrawTextW(dc,spdStr.c_str(),-1,&sLeft,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
-     RECT sLbl{tSpd.left+px(12),tSpd.top+px(30),tSpd.left+iw/2,tSpd.bottom-px(6)};
-     SelectObject(dc,smallFont);SetTextColor(dc,ColInkSoft);
-     DrawTextW(dc,running?L"实时吞吐":L"历史均速",-1,&sLbl,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
-     RECT pRight{tSpd.left+iw/2,tSpd.top+px(8),tSpd.right-px(10),tSpd.top+px(30)};
-     SelectObject(dc,boldFont);SetTextColor(dc,ColInk);
-     auto peakStr=formatSpeed(telemetry.peakSpeedBps);
-     DrawTextW(dc,peakStr.c_str(),-1,&pRight,DT_RIGHT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
-     RECT pLbl{tSpd.left+iw/2,tSpd.top+px(30),tSpd.right-px(10),tSpd.bottom-px(6)};
-     SelectObject(dc,smallFont);SetTextColor(dc,ColInkSoft);
-     DrawTextW(dc,L"峰值速率",-1,&pLbl,DT_RIGHT|DT_VCENTER|DT_SINGLELINE);
-    }
-
-    // Compact 4-column Queue Status Row
-    int qTop=dashTop+dashH+px(12),qH=px(52),qGap=px(6),qW=(iw-qGap*3)/4;
+    int qTop=iy+px(46),qH=px(54),qGap=px(6),qW=(iw-qGap*3)/4;
     struct Metric{const wchar_t* label;unsigned val;COLORREF col;};
     std::array<Metric,4> metrics{{
      {L"待开始",counts.waiting,ColInk},
@@ -1217,7 +1209,7 @@ void paint(){
       SelectObject(dc,boldFont);SetTextColor(dc,metrics[size_t(i)].col);
       auto numStr=std::to_wstring(metrics[size_t(i)].val);
       DrawTextW(dc,numStr.c_str(),-1,&numR,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
-      RECT lblR{tr.left+px(2),tr.top+px(29),tr.right-px(2),tr.bottom-px(4)};
+      RECT lblR{tr.left+px(2),tr.top+px(30),tr.right-px(2),tr.bottom-px(4)};
       SelectObject(dc,smallFont);SetTextColor(dc,ColInkSoft);
       DrawTextW(dc,metrics[size_t(i)].label,-1,&lblR,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
      }
@@ -1226,7 +1218,7 @@ void paint(){
     if(hintY+px(32)<ir.bottom-px(8)){
      RECT hr{ix,hintY,ix+iw,ir.bottom-px(10)};
      SelectObject(dc,smallFont);SetTextColor(dc,ColInkMuted);
-     std::wstring tip=L"Ctrl+F 查找 · Ctrl+, 本批选项 · 双击完成项打开目录";
+     std::wstring tip=L"峰值速率："+formatSpeed(telemetry.peakSpeedBps)+L"\nCtrl+F 查找 · Ctrl+, 本批选项 · 双击完成项打开目录";
      DrawTextW(dc,tip.c_str(),-1,&hr,DT_LEFT|DT_WORDBREAK);
     }
     SelectObject(dc,of);
@@ -1458,7 +1450,7 @@ LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
  case WM_DRAWITEM:if(reinterpret_cast<DRAWITEMSTRUCT*>(lp)->CtlType==ODT_BUTTON){drawButton(reinterpret_cast<DRAWITEMSTRUCT*>(lp));return TRUE;}break;
  case WM_DROPFILES:{auto drop=reinterpret_cast<HDROP>(wp);auto files=pathsFromDrop(drop);DragFinish(drop);try{receiveFiles(files);}catch(const std::exception& e){message(errorText(e));}return 0;}
  case WM_QUEUE_UPDATE:if(!queueTimerArmed){queueTimerArmed=true;if(!SetTimer(hwnd,QueueRefreshTimer,100,nullptr)){queueTimerArmed=false;flushUpdates();}}return 0;
- case WM_TIMER:if(wp==AnimTimer){tickAnimations();return 0;}if(wp==WorkspaceTimer){try{if(running){updatePhaseCaption();if(currentPage==Page::Queue&&inspectorCardRect.right>inspectorCardRect.left)InvalidateRect(window,&inspectorCardRect,FALSE);}checkWorkspaceSave();}catch(const std::exception& e){feedback(L"工作台快照未能保存："+errorText(e));}return 0;}if(wp==QueueRefreshTimer){flushUpdates();return 0;}if(wp==PasswordPreviewTimer){KillTimer(hwnd,PasswordPreviewTimer);updatePasswordPreview();return 0;}break;
+ case WM_TIMER:if(wp==AnimTimer){tickAnimations();return 0;}if(wp==WorkspaceTimer){try{if(running){updatePhaseCaption();if(currentPage==Page::Queue){if(telemetryCardRect.right>telemetryCardRect.left)InvalidateRect(window,&telemetryCardRect,FALSE);if(inspectorCardRect.right>inspectorCardRect.left)InvalidateRect(window,&inspectorCardRect,FALSE);}}checkWorkspaceSave();}catch(const std::exception& e){feedback(L"工作台快照未能保存："+errorText(e));}return 0;}if(wp==QueueRefreshTimer){flushUpdates();return 0;}if(wp==PasswordPreviewTimer){KillTimer(hwnd,PasswordPreviewTimer);updatePasswordPreview();return 0;}break;
  case WM_FINISHED:{
   queueTimerArmed=false;KillTimer(hwnd,QueueRefreshTimer);backgroundUpdates.take();
   if(batchTimingActive){
@@ -1578,7 +1570,7 @@ LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
   if(id==NewPassword&&HIWORD(wp)==EN_CHANGE){SetTimer(hwnd,PasswordPreviewTimer,160,nullptr);return 0;}
   if(id==PasswordSearch&&HIWORD(wp)==EN_CHANGE){refreshPasswords();return 0;}switch(id){
   case QueueTab:showPage(Page::Queue);break;case PasswordTab:showPage(Page::Passwords);break;
-  case IdToggleOptions:showOptionsDrawer=!showOptionsDrawer;ensureAnimTimer();InvalidateRect(btnToggleOptions,nullptr,FALSE);break;
+  case IdToggleOptions:showOptionsDrawer=!showOptionsDrawer;drawerAnim=showOptionsDrawer?1.0f:0.0f;layout();InvalidateRect(btnToggleOptions,nullptr,FALSE);break;
   case IdToggleSearch:showSearchBar=!showSearchBar;if(!showSearchBar&&!taskView.unfiltered()){resetTaskViewUI();refresh();}layout();if(showSearchBar)focusAndReveal(GetDlgItem(hwnd,QueueSearch));InvalidateRect(btnToggleSearch,nullptr,FALSE);break;
   case IdQuickClearDone:SendMessageW(hwnd,WM_COMMAND,ClearDone,0);break;
   case Add:case DropZone:addFiles(chooseFiles());break;case AddFolder:{auto dir=chooseDirectory();if(!dir.empty())addFiles({dir});break;}
@@ -1655,7 +1647,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int show){
    if(ctrl&&msg.wParam=='A'&&(focus==list||focus==volumeList)){ListView_SetItemState(focus,-1,LVIS_SELECTED,LVIS_SELECTED);if(focus==list)updateControls();else updateVolumeControls();continue;}
    if(ctrl&&msg.wParam=='V'&&(focus==list||focus==volumeList)){invokeCommand(focus==list?PasteFiles:VolumePaste);continue;}
    if(ctrl&&msg.wParam=='F'&&(currentPage==Page::Queue||currentPage==Page::Passwords)){if(currentPage==Page::Queue&&!showSearchBar){showSearchBar=true;layout();}auto search=GetDlgItem(window,currentPage==Page::Queue?QueueSearch:PasswordSearch);focusAndReveal(search);SendMessageW(search,EM_SETSEL,0,-1);revealFocus();continue;}
-   if(ctrl&&msg.wParam==VK_OEM_COMMA&&currentPage==Page::Queue){showOptionsDrawer=!showOptionsDrawer;ensureAnimTimer();continue;}
+   if(ctrl&&msg.wParam==VK_OEM_COMMA&&currentPage==Page::Queue){showOptionsDrawer=!showOptionsDrawer;drawerAnim=showOptionsDrawer?1.0f:0.0f;layout();continue;}
    if(ctrl&&(msg.wParam==VK_UP||msg.wParam==VK_DOWN)&&(focus==list||focus==volumeList)){invokeCommand(focus==list?(msg.wParam==VK_UP?Up:Down):(msg.wParam==VK_UP?VolumeUp:VolumeDown));continue;}
    if(msg.wParam==VK_DELETE&&(focus==list||focus==volumeList)){invokeCommand(focus==list?Remove:VolumeRemove);continue;}
    if(msg.wParam==VK_ESCAPE&&(focus==GetDlgItem(window,QueueSearch)||focus==GetDlgItem(window,PasswordSearch))){SetWindowTextW(focus,L"");continue;}
