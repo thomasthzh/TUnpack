@@ -50,7 +50,7 @@ void PasswordBook::saveLocked() {
 size_t PasswordBook::count() const { std::scoped_lock lock(mutex_); return entries_.size(); }
 std::vector<Password> PasswordBook::snapshot() const {std::scoped_lock lock(mutex_);return entries_;}
 struct PasswordChanges {PasswordImport counts;std::vector<std::wstring> additions;};
-static std::wstring readPasswordText(const fs::path& file,uint64_t limit){
+static std::wstring readPasswordText(const fs::path& file,uint64_t limit,bool allowAcpFallback=false){
     auto size=fs::file_size(file);
     if(size>limit)throw std::runtime_error(utf8(limit==65536?L"自动密码提示超过 64 KiB":L"密码文本超过 16 MiB，请拆分后导入；不要将压缩分卷作为密码文本。"));
     std::ifstream input(file,std::ios::binary);if(!input)throw std::runtime_error("Cannot read password text file");
@@ -59,8 +59,22 @@ static std::wstring readPasswordText(const fs::path& file,uint64_t limit){
     if(text.starts_with("\xEF\xBB\xBF"))text.erase(0,3);
     if(std::any_of(text.begin(),text.end(),[](unsigned char c){return c<32&&c!='\r'&&c!='\n'&&c!='\t';}))throw std::runtime_error(utf8(L"文件含有二进制数据，请使用 UTF-8 密码文本。"));
     if(text.empty())return {};
-    int length=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,text.data(),int(text.size()),nullptr,0);if(!length)throw std::runtime_error(utf8(L"文件不是有效的 UTF-8 文本，请从原软件重新导出。"));
-    std::wstring decoded(size_t(length),L'\0');MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,text.data(),int(text.size()),decoded.data(),length);return decoded;
+    int length=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,text.data(),int(text.size()),nullptr,0);
+    if(length){
+        std::wstring decoded(size_t(length),L'\0');
+        MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,text.data(),int(text.size()),decoded.data(),length);
+        return decoded;
+    }
+    if(allowAcpFallback){
+        int acpLen=MultiByteToWideChar(936,MB_ERR_INVALID_CHARS,text.data(),int(text.size()),nullptr,0);
+        if(acpLen){
+            std::wstring decoded(size_t(acpLen),L'\0');
+            MultiByteToWideChar(936,MB_ERR_INVALID_CHARS,text.data(),int(text.size()),decoded.data(),acpLen);
+            bool hasCjk=std::any_of(decoded.begin(),decoded.end(),[](wchar_t c){return c>=0x4E00&&c<=0x9FFF;});
+            if(hasCjk)return decoded;
+        }
+    }
+    throw std::runtime_error(utf8(L"文件不是有效的 UTF-8 文本，请从原软件重新导出。"));
 }
 static std::wstring filenameHint(const fs::path& file){
     auto name=file.stem();
@@ -99,7 +113,7 @@ std::vector<std::wstring> PasswordBook::ranked(const fs::path& file,const std::w
     auto append=[&](const std::wstring& value){if(!value.empty()&&seen.insert(value).second)out.push_back(value);};
     append(preferred);
     auto hint=[&](const std::wstring& text) {
-        static const wchar_t* const keywords[]={L"密码",L"解压码",L"password",L"passwd",L"pwd",L"pass"};
+        static const wchar_t* const keywords[]={L"解压密码",L"密码",L"解压码",L"提取码",L"密钥",L"口令",L"password",L"passwd",L"pwd",L"pass",L"pw",L"key"};
         auto isSep=[](wchar_t c){return iswspace(c)||c==L':'||c==L'：'||c==L'='||c==L'.'||c==L'_'||c==L'-';};
         auto isStop=[](wchar_t c){return iswspace(c)||c==L'['||c==L']'||c==L'【'||c==L'】'||c==L'('||c==L')'||c==L'（'||c==L'）'||c==L','||c==L'，'||c==L';'||c==L'；';};
         for(size_t i=0;i<text.size();){
@@ -121,13 +135,25 @@ std::vector<std::wstring> PasswordBook::ranked(const fs::path& file,const std::w
         }
     };
     hint(filenameHint(file));hint(file.stem().wstring());
-    for(const auto* name:{L"password.txt",L"密码.txt",L"解压密码.txt",L"说明.txt"}) {
-        auto p=file.parent_path()/name;
-        std::error_code error;if(!fs::is_regular_file(p,error))continue;
+    if(file.has_parent_path()){
+        auto parentName=file.parent_path().filename().wstring();
+        if(parentName.find(L"密码")!=std::wstring::npos||parentName.find(L"解压码")!=std::wstring::npos||parentName.find(L"提取码")!=std::wstring::npos)
+            hint(parentName);
+    }
+    std::unordered_set<std::wstring> readHints;
+    auto tryHintFile=[&](const fs::path& p,bool rawLines,bool allowAcp){
+        auto key=lower(p.filename().wstring());
+        if(!readHints.insert(key).second)return;
+        std::error_code error;if(!fs::is_regular_file(p,error))return;
         try{
-            auto w=readPasswordText(p,65536);hint(w);
-            if(std::wstring(name)!=L"说明.txt") for(const auto& line:splitLines(w)) append(line);
+            auto w=readPasswordText(p,65536,allowAcp);hint(w);
+            if(rawLines)for(const auto& line:splitLines(w))append(line);
         }catch(const std::exception&){/* Optional local hints must not block the archive. */}
+    };
+    for(const auto* name:{L"password.txt",L"密码.txt",L"解压密码.txt",L"说明.txt",L"readme.txt"}){
+        std::wstring n(name);
+        bool isNote=(n==L"说明.txt"||n==L"readme.txt");
+        tryHintFile(file.parent_path()/name,!isNote,isNote||n==L"解压密码.txt");
     }
     auto items=snapshot();
     auto directory=lower(fs::absolute(file).parent_path().wstring());

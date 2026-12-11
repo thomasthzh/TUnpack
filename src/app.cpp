@@ -2,9 +2,11 @@
 #include "file_drop.hpp"
 #include "workspace.hpp"
 #include "shell_open.hpp"
+#include "storage.hpp"
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <shellapi.h>
 #include <shlwapi.h>
 #include <windowsx.h>
@@ -12,6 +14,8 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <thread>
 #include <algorithm>
@@ -58,10 +62,167 @@ std::array<TableSizing,PageCount> columnSizes{};
 float dragAnim=0.0f,displayProgress=0.0f,targetProgress=0.0f,shimmerPhase=0.0f;
 float drawerAnim=0.0f,donePulse=0.0f;
 bool progressActive=false,progressUnknown=false,animRunning=false;
+bool queueTimerArmed=false;
+unsigned animIntervalMs=16;
 std::map<HWND,float> btnHoverAnim;
 HWND hoveredBtn=nullptr;
+int hoveredRow=-1;
 RECT customProgressRect{},listCardRect{},inspectorCardRect{},drawerCardRect{};
 HIMAGELIST rowHeightList=nullptr;
+Counts cachedCounts{};
+ITaskbarList3* taskbarList=nullptr;
+
+// Persistent Telemetry Dashboard (total duration + total extracted volume)
+struct TelemetryStats {
+ uint64_t totalExtractedBytes=0;
+ uint64_t totalExtractMs=0;
+ uint64_t totalCompletedTasks=0;
+ uint64_t totalArchives=0;
+ uint64_t peakSpeedBps=0;
+ uint64_t lastUpdatedEpochSec=0;
+};
+TelemetryStats telemetry{};
+std::chrono::steady_clock::time_point batchStart{};
+bool batchTimingActive=false;
+uint64_t liveRunningBytes=0,lastSpeedSampleBytes=0,liveSpeedBps=0;
+std::chrono::steady_clock::time_point lastSpeedSampleAt{},lastTelemetrySaveAt{};
+std::set<uint64_t> accountedTasks;
+
+// Persistent GDI resource cache & double-buffer surfaces (zero per-frame handle allocation)
+struct GdiCache {
+ HBRUSH canvas=nullptr,surface=nullptr,surfaceMuted=nullptr,orangeWash=nullptr;
+ HBRUSH rowAlt=nullptr,rowHover=nullptr,orange=nullptr,emerald=nullptr;
+ HBRUSH pillDoneBg=nullptr,pillRunBg=nullptr,pillAttnBg=nullptr,shimmer=nullptr;
+ HPEN border=nullptr,rowDivider=nullptr;
+ HDC backDc=nullptr,btnDc=nullptr;
+ HBITMAP backBmp=nullptr,btnBmp=nullptr;
+ HGDIOBJ backOldBmp=nullptr,btnOldBmp=nullptr;
+ int backW=0,backH=0,btnW=0,btnH=0;
+ void init(){
+  if(canvas)return;
+  canvas=CreateSolidBrush(RGB(246,245,240));
+  surface=CreateSolidBrush(RGB(255,255,255));
+  surfaceMuted=CreateSolidBrush(RGB(238,236,229));
+  orangeWash=CreateSolidBrush(RGB(255,243,236));
+  rowAlt=CreateSolidBrush(RGB(251,250,247));
+  rowHover=CreateSolidBrush(RGB(247,245,239));
+  orange=CreateSolidBrush(RGB(238,101,49));
+  emerald=CreateSolidBrush(RGB(22,138,76));
+  pillDoneBg=CreateSolidBrush(RGB(220,252,231));
+  pillRunBg=CreateSolidBrush(RGB(255,237,213));
+  pillAttnBg=CreateSolidBrush(RGB(254,243,199));
+  shimmer=CreateSolidBrush(RGB(255,182,148));
+  border=CreatePen(PS_SOLID,1,RGB(224,221,212));
+  rowDivider=CreatePen(PS_SOLID,1,RGB(238,235,227));
+ }
+ HDC ensureBack(HDC ref,int w,int h){
+  if(!backDc)backDc=CreateCompatibleDC(ref);
+  if(w!=backW||h!=backH||!backBmp){
+   if(backBmp){SelectObject(backDc,backOldBmp);DeleteObject(backBmp);backBmp=nullptr;}
+   backBmp=CreateCompatibleBitmap(ref,std::max(1,w),std::max(1,h));
+   backOldBmp=SelectObject(backDc,backBmp);
+   backW=std::max(1,w);backH=std::max(1,h);
+  }
+  return backDc;
+ }
+ HDC ensureBtn(HDC ref,int w,int h){
+  if(!btnDc)btnDc=CreateCompatibleDC(ref);
+  if(w>btnW||h>btnH||!btnBmp){
+   if(btnBmp){SelectObject(btnDc,btnOldBmp);DeleteObject(btnBmp);btnBmp=nullptr;}
+   btnW=std::max(btnW,std::max(1,w));btnH=std::max(btnH,std::max(1,h));
+   btnBmp=CreateCompatibleBitmap(ref,btnW,btnH);
+   btnOldBmp=SelectObject(btnDc,btnBmp);
+  }
+  return btnDc;
+ }
+ void destroy(){
+  if(backBmp){SelectObject(backDc,backOldBmp);DeleteObject(backBmp);backBmp=nullptr;}
+  if(backDc){DeleteDC(backDc);backDc=nullptr;}
+  if(btnBmp){SelectObject(btnDc,btnOldBmp);DeleteObject(btnBmp);btnBmp=nullptr;}
+  if(btnDc){DeleteDC(btnDc);btnDc=nullptr;}
+  for(auto* b:{&canvas,&surface,&surfaceMuted,&orangeWash,&rowAlt,&rowHover,&orange,&emerald,&pillDoneBg,&pillRunBg,&pillAttnBg,&shimmer}){if(*b){DeleteObject(*b);*b=nullptr;}}
+  for(auto* p:{&border,&rowDivider}){if(*p){DeleteObject(*p);*p=nullptr;}}
+ }
+};
+GdiCache gdi;
+
+struct LayoutKey {
+ int w=0,h=0,scrollX=0,scrollY=0,drawerH=0;
+ UINT dpi=0;
+ Page page=Page::Queue;
+ bool hasItems=false,searchOpen=false,showQuickClear=false,running=false,repairVis=false;
+ size_t selCount=0;
+ bool operator==(const LayoutKey&) const = default;
+};
+LayoutKey lastLayoutKey{};
+bool layoutKeyValid=false;
+
+void loadTelemetry(){
+ try{
+  auto path=storage::dataPath(L"telemetry.dat");
+  if(!fs::exists(path))return;
+  std::ifstream in(path,std::ios::binary);
+  std::string data((std::istreambuf_iterator<char>(in)),{});
+  if(data.size()<8+48||data.compare(0,8,"TUNPKS1\n")!=0)return;
+  size_t pos=8;
+  telemetry.totalExtractedBytes=storage::get64(data,pos);
+  telemetry.totalExtractMs=storage::get64(data,pos);
+  telemetry.totalCompletedTasks=storage::get64(data,pos);
+  telemetry.totalArchives=storage::get64(data,pos);
+  telemetry.peakSpeedBps=storage::get64(data,pos);
+  telemetry.lastUpdatedEpochSec=storage::get64(data,pos);
+ }catch(...){telemetry={};}
+}
+void saveTelemetry(bool force=false){
+ auto now=std::chrono::steady_clock::now();
+ if(!force&&lastTelemetrySaveAt.time_since_epoch().count()!=0&&now-lastTelemetrySaveAt<std::chrono::seconds(2))return;
+ lastTelemetrySaveAt=now;
+ try{
+  telemetry.lastUpdatedEpochSec=uint64_t(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
+  std::string data="TUNPKS1\n";
+  storage::put64(data,telemetry.totalExtractedBytes);
+  storage::put64(data,telemetry.totalExtractMs);
+  storage::put64(data,telemetry.totalCompletedTasks);
+  storage::put64(data,telemetry.totalArchives);
+  storage::put64(data,telemetry.peakSpeedBps);
+  storage::put64(data,telemetry.lastUpdatedEpochSec);
+  storage::atomicWrite(storage::dataPath(L"telemetry.dat"),data);
+ }catch(...){}
+}
+uint64_t liveTotalBytes(){return telemetry.totalExtractedBytes+(running?liveRunningBytes:0);}
+uint64_t liveTotalMs(){
+ if(!running||!batchTimingActive)return telemetry.totalExtractMs;
+ auto ms=uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-batchStart).count());
+ return telemetry.totalExtractMs+ms;
+}
+std::wstring formatDuration(uint64_t ms){
+ if(ms<1000)return L"0 秒";
+ uint64_t secs=ms/1000;
+ uint64_t hrs=secs/3600,mins=(secs%3600)/60,s=secs%60;
+ if(hrs)return std::to_wstring(hrs)+L"h "+std::to_wstring(mins)+L"m";
+ if(mins)return std::to_wstring(mins)+L"m "+std::to_wstring(s)+L"s";
+ return std::to_wstring(s)+L" 秒";
+}
+std::wstring formatSpeed(uint64_t bps){
+ if(!bps)return L"—";
+ return formatBytes(bps)+L"/s";
+}
+void syncTaskbarProgress(){
+ if(!taskbarList||!window)return;
+ if(running){
+  if(stopped)taskbarList->SetProgressState(window,TBPF_PAUSED);
+  else if(progressUnknown)taskbarList->SetProgressState(window,TBPF_INDETERMINATE);
+  else{
+   taskbarList->SetProgressState(window,TBPF_NORMAL);
+   taskbarList->SetProgressValue(window,ULONGLONG(std::clamp(int(targetProgress),0,100)),100);
+  }
+ }else if(cachedCounts.attention>0){
+  taskbarList->SetProgressState(window,TBPF_ERROR);
+  taskbarList->SetProgressValue(window,100,100);
+ }else{
+  taskbarList->SetProgressState(window,TBPF_NOPROGRESS);
+ }
+}
 
 // Swiss Industrial Ceramic + Graphite + International Orange Palette
 constexpr COLORREF ColCanvas=RGB(246,245,240);
@@ -98,8 +259,13 @@ void applyModernDwm(HWND hwnd){
   FreeLibrary(dwm);
  }
 }
-void ensureAnimTimer(){
- if(!animRunning&&window){SetTimer(window,AnimTimer,16,nullptr);animRunning=true;}
+void ensureAnimTimer(unsigned interval=16){
+ if(!window||IsIconic(window))return;
+ if(!animRunning||interval<animIntervalMs){
+  animIntervalMs=interval;
+  SetTimer(window,AnimTimer,interval,nullptr);
+  animRunning=true;
+ }
 }
 
 Workspace startupWorkspace;
@@ -140,9 +306,9 @@ void focusAndReveal(HWND target){SetFocus(target);rememberFocus();revealFocus();
 bool receiveFiles(const std::vector<fs::path>& files);
 void updateIcons(){
  auto load=[&](int size){return static_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(101),IMAGE_ICON,size,size,LR_DEFAULTCOLOR));};
- auto big=load(GetSystemMetricsForDpi(SM_CXICON,dpi)),small=load(GetSystemMetricsForDpi(SM_CXSMICON,dpi)),hero=load(px(42));
- SendMessageW(window,WM_SETICON,ICON_BIG,reinterpret_cast<LPARAM>(big));SendMessageW(window,WM_SETICON,ICON_SMALL,reinterpret_cast<LPARAM>(small));
- for(auto icon:{iconLarge,iconSmall,iconHero})if(icon)DestroyIcon(icon);iconLarge=big;iconSmall=small;iconHero=hero;
+ auto big=load(GetSystemMetricsForDpi(SM_CXICON,dpi)),smIcon=load(GetSystemMetricsForDpi(SM_CXSMICON,dpi)),hero=load(px(42));
+ SendMessageW(window,WM_SETICON,ICON_BIG,reinterpret_cast<LPARAM>(big));SendMessageW(window,WM_SETICON,ICON_SMALL,reinterpret_cast<LPARAM>(smIcon));
+ for(auto icon:{iconLarge,iconSmall,iconHero})if(icon)DestroyIcon(icon);iconLarge=big;iconSmall=smIcon;iconHero=hero;
 }
 HWND control(const wchar_t* cls,const wchar_t* label,DWORD style,Id id){
  bool isEdit=wcscmp(cls,WC_EDITW)==0;
@@ -220,10 +386,21 @@ void layout(){
   int w=l.width,h=l.height;
   auto sel=selectedIndices(list,rows.size());
   bool hasSel=!sel.empty();
-  bool hasItems=queue.counts().total()>0;
+  bool hasItems=cachedCounts.total()>0;
   bool searchOpen=showSearchBar||!taskView.unfiltered();
   bool optsOpen=showOptionsDrawer;
   bool dualCol=hasItems||(drawerAnim>0.01f);
+  bool repairVis=false;
+  if(sel.size()==1&&size_t(sel.front())<rows.size()){
+   const auto& t=rows[size_t(sel.front())].task;
+   repairVis=t.state==State::Attention&&(t.result.status==L"password_required"||t.result.status==L"missing_volume"||t.result.status==L"ambiguous_volume"||t.result.status==L"source_unavailable");
+  }
+  int drawerH=dualCol?int(std::round(218.0f*drawerAnim)):0;
+  bool showQuickClear=hasItems&&cachedCounts.done>0&&!running;
+  LayoutKey key{w,h,scrollX,scrollY,drawerH,dpi,currentPage,hasItems,searchOpen,showQuickClear,running,repairVis,sel.size()};
+  if(layoutKeyValid&&key==lastLayoutKey){layingOut=false;return;}
+  bool sizeOrPageChanged=!layoutKeyValid||lastLayoutKey.w!=w||lastLayoutKey.h!=h||lastLayoutKey.dpi!=dpi||lastLayoutKey.page!=currentPage||lastLayoutKey.hasItems!=hasItems;
+  lastLayoutKey=key;layoutKeyValid=true;
 
   // Header: Segmented pill switcher + calm utility pills on the right
   placeHwnd(GetDlgItem(window,QueueTab),248,26,96,34);
@@ -259,14 +436,14 @@ void layout(){
    ly+=42;
   }
 
-  int dropH=hasItems?68:std::max(180,bodyBottom-ly-24);
+  int dropH=hasItems?68:std::max(180,bodyBottom-ly-54);
   showCtrl(DropZone,true);
   placeHwnd(GetDlgItem(window,DropZone),leftX,ly,leftW,dropH);
   ly+=dropH+12;
 
-  showCtrl(IdQuickClearDone,hasItems&&queue.counts().done>0&&!running);
+  showCtrl(IdQuickClearDone,showQuickClear);
   if(hasItems){
-   if(queue.counts().done>0&&!running)placeHwnd(btnQuickClearDone,leftX+leftW-96,ly,96,24);
+   if(showQuickClear)placeHwnd(btnQuickClearDone,leftX+leftW-96,ly,96,24);
    ly+=28;
    int listH=std::max(90,bodyBottom-ly);
    showCtrl(List,true);
@@ -279,12 +456,6 @@ void layout(){
   }
 
   // === RIGHT COLUMN: Task Inspector Card + Animated Options Card ===
-  bool repairVis=false;
-  if(sel.size()==1){
-   auto t=queue.get(rows[size_t(sel.front())].task.id);
-   repairVis=t&&t->state==State::Attention&&(t->result.status==L"password_required"||t->result.status==L"missing_volume"||t->result.status==L"ambiguous_volume"||t->result.status==L"source_unavailable");
-  }
-  int drawerH=dualCol?int(std::round(218.0f*drawerAnim)):0;
   int drawerGap=(drawerH>4)?12:0;
   int inspTop=topY;
   int inspH=dualCol?std::max(140,bodyBottom-inspTop-drawerH-drawerGap):0;
@@ -377,7 +548,10 @@ void layout(){
   placeHwnd(status,28,footerTop+34,std::max(120,textRight-28),18);
   auto pb=pixelBox({28,footerTop+58,std::max(120,textRight-28),6},dpi,scrollX,scrollY);
   customProgressRect={pb.x,pb.y,pb.right(),pb.bottom()};
+  if(sizeOrPageChanged)fitTable(list,Page::Queue);
+  InvalidateRect(window,nullptr,FALSE);layingOut=false;return;
  }else if(currentPage==Page::Passwords){
+  layoutKeyValid=false;
   // Modern Dual-Column Password Book
   int w=l.width,h=l.height;
   showCtrl(IdToggleOptions,false);showCtrl(IdToggleSearch,false);showCtrl(IdQuickClearDone,false);
@@ -407,7 +581,9 @@ void layout(){
   placeHwnd(GetDlgItem(window,ImportPasswords),rightX+pad+halfW+8,btnRowY,halfW,34);
   placeHwnd(GetDlgItem(window,UsePassword),rightX+pad,btnRowY+42,innerW,32);
   placeHwnd(GetDlgItem(window,PasswordFeedback),rightX+pad,btnRowY+80,innerW,30);
+  fitTable(passwordList,Page::Passwords);
  }else{
+  layoutKeyValid=false;
   showCtrl(IdToggleOptions,false);showCtrl(IdToggleSearch,false);showCtrl(IdQuickClearDone,false);
   listCardRect={};inspectorCardRect={};drawerCardRect={};customProgressRect={};
   auto batch=BeginDeferWindowPos(int(l.boxes.size()));
@@ -416,8 +592,8 @@ void layout(){
   if(!queued||!EndDeferWindowPos(batch))place([](HWND target,const Box& box){SetWindowPos(target,nullptr,box.x,box.y,box.width,box.height,SWP_NOZORDER|SWP_NOACTIVATE);return true;});
   placeHwnd(GetDlgItem(window,QueueTab),248,26,96,34);
   placeHwnd(GetDlgItem(window,PasswordTab),350,26,88,34);
+  fitTable(volumeList,Page::Volumes);
  }
- fitTable(list,Page::Queue);fitTable(passwordList,Page::Passwords);fitTable(volumeList,Page::Volumes);
  InvalidateRect(window,nullptr,FALSE);layingOut=false;
 }
 void scrollView(int bar,int value){workspaceChanged();SCROLLINFO info{sizeof(info),SIF_POS};info.nPos=value;SetScrollInfo(window,bar,&info,TRUE);if(bar==SB_VERT)scrollY=GetScrollPos(window,bar);else scrollX=GetScrollPos(window,bar);layout();InvalidateRect(window,nullptr,FALSE);}
@@ -449,19 +625,21 @@ void setProgress(int percent,bool active){
  progressActive=active;
  progressUnknown=active&&percent<0;
  targetProgress=percent<0?(active?0.0f:0.0f):float(std::clamp(percent,0,100));
- ensureAnimTimer();
+ syncTaskbarProgress();
+ ensureAnimTimer(active?33:16);
 }
 void tickAnimations(){
- bool needMore=false;
+ if(IsIconic(window)){KillTimer(window,AnimTimer);animRunning=false;return;}
+ bool needFast=false,needSlow=false;
  // 1. Drag-hover smooth glow interpolation
  float dragTarget=dragHover?1.0f:0.0f;
  if(std::fabs(dragAnim-dragTarget)>0.005f){
   dragAnim+=(dragTarget-dragAnim)*0.22f;
   if(std::fabs(dragAnim-dragTarget)<=0.005f)dragAnim=dragTarget;
   InvalidateRect(GetDlgItem(window,DropZone),nullptr,FALSE);
-  needMore=true;
+  needFast=true;
  }
- if(dragHover){shimmerPhase+=0.08f;InvalidateRect(GetDlgItem(window,DropZone),nullptr,FALSE);needMore=true;}
+ if(dragHover){shimmerPhase+=0.08f;InvalidateRect(GetDlgItem(window,DropZone),nullptr,FALSE);needFast=true;}
 
  // 2. Button hover smooth fade-in / fade-out
  for(auto it=btnHoverAnim.begin();it!=btnHoverAnim.end();){
@@ -470,7 +648,7 @@ void tickAnimations(){
    it->second+=(target-it->second)*0.26f;
    if(std::fabs(it->second-target)<=0.01f)it->second=target;
    InvalidateRect(it->first,nullptr,FALSE);
-   needMore=true;
+   needFast=true;
    ++it;
   }else if(target==0.0f){
    it=btnHoverAnim.erase(it);
@@ -479,7 +657,7 @@ void tickAnimations(){
  if(hoveredBtn&&!btnHoverAnim.contains(hoveredBtn)){
   btnHoverAnim[hoveredBtn]=0.05f;
   InvalidateRect(hoveredBtn,nullptr,FALSE);
-  needMore=true;
+  needFast=true;
  }
 
  // 3. Smooth 60fps Options Drawer slide animation
@@ -488,32 +666,37 @@ void tickAnimations(){
   drawerAnim+=(drawerTarget-drawerAnim)*0.28f;
   if(std::fabs(drawerAnim-drawerTarget)<=0.008f)drawerAnim=drawerTarget;
   layout();
-  needMore=true;
+  needFast=true;
  }
 
- // 4. 60fps spring-smoothed progress bar + shimmer + completion pulse
+ // 4. Spring-smoothed progress bar + shimmer + completion pulse (dirty-rect only!)
  bool progDirty=false;
  if(std::fabs(displayProgress-targetProgress)>0.15f){
-  displayProgress+=(targetProgress-displayProgress)*0.18f;
+  displayProgress+=(targetProgress-displayProgress)*0.22f;
   if(std::fabs(displayProgress-targetProgress)<=0.15f)displayProgress=targetProgress;
-  progDirty=true;needMore=true;
+  progDirty=true;needSlow=true;
  }
  if(donePulse>0.01f){
   donePulse*=0.90f;
   if(donePulse<=0.01f)donePulse=0.0f;
-  progDirty=true;needMore=true;
+  progDirty=true;needFast=true;
  }
  if(progressActive){
-  shimmerPhase+=0.055f;
+  shimmerPhase+=0.085f;
   if(shimmerPhase>6.283185f)shimmerPhase-=6.283185f;
-  progDirty=true;needMore=true;
+  progDirty=true;needSlow=true;
  }
  if(progDirty&&currentPage==Page::Queue){
   RECT inv=customProgressRect;InflateRect(&inv,px(4),px(4));
   InvalidateRect(window,&inv,FALSE);
  }
 
- if(!needMore&&animRunning){KillTimer(window,AnimTimer);animRunning=false;}
+ if(!needFast&&!needSlow){
+  if(animRunning){KillTimer(window,AnimTimer);animRunning=false;}
+ }else{
+  unsigned want=needFast?16u:33u;
+  if(want!=animIntervalMs){animIntervalMs=want;SetTimer(window,AnimTimer,want,nullptr);}
+ }
 }
 void resetTaskViewUI(){
  taskView={};
@@ -524,15 +707,20 @@ void resetTaskViewUI(){
  workspaceChanged();
 }
 void updatePhaseCaption(){
- auto counts=queue.counts();auto task=activeTaskId?queue.get(activeTaskId):std::optional<Task>{};
+ auto task=activeTaskId?queue.get(activeTaskId):std::optional<Task>{};
  std::wstring detail=task&&task->state==State::Running?taskName(*task)+L" · "+taskProgressCaption(*task):currentPhase;
- if(counts.running>1&&!detail.empty())detail=L"并行处理 "+std::to_wstring(counts.running)+L" 项 · "+detail;
- auto phase=phaseCaption(counts,running,stopped,detail,pauseAfterCurrent);
+ if(cachedCounts.running>1&&!detail.empty())detail=L"并行处理 "+std::to_wstring(cachedCounts.running)+L" 项 · "+detail;
+ if(running&&liveSpeedBps>0)detail=(detail.empty()?L"":detail+L" · ")+formatSpeed(liveSpeedBps);
+ auto phase=phaseCaption(cachedCounts,running,stopped,detail,pauseAfterCurrent);
  if(text(phaseStatus)!=phase)SetWindowTextW(phaseStatus,phase.c_str());
 }
 void updateControls(){
- auto selected=selectedIndices(list,rows.size());std::optional<Task> task=selected.size()==1?queue.get(rows[size_t(selected.front())].task.id):std::optional<Task>{};auto c=queue.counts();bool hasWaiting=std::any_of(selected.begin(),selected.end(),[](auto i){return rows[size_t(i)].task.state==State::Waiting;});auto enable=[&](Id id,bool value){EnableWindow(GetDlgItem(window,id),value);};
- enable(Start,!running&&c.waiting);enable(Cancel,running&&!stopped);std::wstring startLabel=running?L"正在并行解压…":c.waiting?(pauseAfterCurrent?L"继续全部 ":L"开始解压 ")+std::to_wstring(c.waiting)+L" 项":L"开始解压";SetWindowTextW(GetDlgItem(window,Start),startLabel.c_str());
+ auto selected=selectedIndices(list,rows.size());std::optional<Task> task=selected.size()==1?queue.get(rows[size_t(selected.front())].task.id):std::optional<Task>{};auto c=cachedCounts;bool hasWaiting=std::any_of(selected.begin(),selected.end(),[](auto i){return rows[size_t(i)].task.state==State::Waiting;});auto enable=[&](Id id,bool value){EnableWindow(GetDlgItem(window,id),value);};
+ enable(Start,!running&&c.waiting);enable(Cancel,running&&!stopped);
+ std::wstring startLabel=running?L"正在并行解压…":c.waiting?(pauseAfterCurrent?L"继续全部 ":L"开始解压 ")+std::to_wstring(c.waiting)+L" 项":L"开始解压";
+ if(text(GetDlgItem(window,Start))!=startLabel)SetWindowTextW(GetDlgItem(window,Start),startLabel.c_str());
+ std::wstring cancelLabel=stopped?L"正在停止…":L"停止";
+ if(text(GetDlgItem(window,Cancel))!=cancelLabel)SetWindowTextW(GetDlgItem(window,Cancel),cancelLabel.c_str());
  enable(Remove,std::any_of(selected.begin(),selected.end(),[](auto i){return rows[size_t(i)].task.state!=State::Running;}));enable(Up,hasWaiting&&taskView.unfiltered()&&!closing);enable(Down,hasWaiting&&taskView.unfiltered()&&!closing);
  bool repair=task&&task->state==State::Attention&&(task->result.status==L"password_required"||task->result.status==L"missing_volume"||task->result.status==L"ambiguous_volume"||task->result.status==L"source_unavailable");enable(NextStep,repair&&!running);ShowWindow(GetDlgItem(window,NextStep),currentPage==Page::Queue&&repair?SW_SHOW:SW_HIDE);if(repair)SetWindowTextW(GetDlgItem(window,NextStep),task->result.status==L"password_required"?L"填写本批密码":task->result.status==L"source_unavailable"?L"重新定位源…":L"补充分卷…");
  enable(Retry,std::any_of(selected.begin(),selected.end(),[](auto i){return retryable(rows[size_t(i)].task);}));enable(OpenOutput,task&&!task->result.output.empty());SetWindowTextW(GetDlgItem(window,OpenOutput),task&&task->state==State::Running?L"查看当前输出":task&&task->state!=State::Done&&!task->result.output.empty()?L"查看保留结果":L"打开结果");enable(Tools,c.total()>0&&!closing);enable(Volumes,!running);enable(Create,!running);
@@ -544,23 +732,65 @@ void updateControls(){
  updatePhaseCaption();
  auto detail=GetDlgItem(window,TaskDetails);if(text(detail)!=details)SetWindowTextW(detail,details.c_str());
  if(currentPage==Page::Queue&&!layingOut)layout();
- InvalidateRect(window,nullptr,FALSE);
+ if(currentPage==Page::Queue&&inspectorCardRect.right>inspectorCardRect.left)InvalidateRect(window,&inspectorCardRect,FALSE);
 }
 void refresh(uint64_t select){
  Selection selection;selection.ids=selectedTasks();int focused=ListView_GetNextItem(list,-1,LVNI_FOCUSED);if(focused>=0&&size_t(focused)<rows.size())selection.focus=rows[size_t(focused)].task.id;
  int mark=ListView_GetSelectionMark(list);if(mark>=0&&size_t(mark)<rows.size())selection.anchor=rows[size_t(mark)].task.id;
  if(restoredSelection){selection=std::move(*restoredSelection);restoredSelection.reset();}
  uint64_t top=0;auto topIndex=ListView_GetTopIndex(list);if(topIndex>=0&&size_t(topIndex)<rows.size())top=rows[size_t(topIndex)].task.id;
- auto snapshot=queue.snapshot();if(select){auto target=std::find_if(snapshot.begin(),snapshot.end(),[&](const auto& t){return t.id==select;});if(target!=snapshot.end()&&taskView.matches(*target)){selection.ids={select};selection.focus=selection.anchor=select;}else select=0;}
+ auto snapshot=queue.snapshot();
+ cachedCounts={};
+ uint64_t runningBytesNow=0;
+ bool telemetryDirty=false;
+ for(const auto& t:snapshot){
+  switch(t.state){
+  case State::Waiting:++(t.paused?cachedCounts.paused:cachedCounts.waiting);break;
+  case State::Running:++cachedCounts.running;if(t.progressUnit==ProgressUnit::Bytes)runningBytesNow+=t.progressDone;break;
+  case State::Done:
+   ++cachedCounts.done;
+   if(running&&accountedTasks.insert(t.id).second&&(t.action==Action::Extract||t.action==Action::Restore)){
+    uint64_t b=t.result.bytes?t.result.bytes:t.progressDone;
+    telemetry.totalExtractedBytes+=b;
+    ++telemetry.totalCompletedTasks;
+    telemetry.totalArchives+=std::max(1u,t.result.archives);
+    telemetryDirty=true;
+   }
+   break;
+  case State::Attention:++cachedCounts.attention;break;
+  case State::Cancelled:++cachedCounts.cancelled;break;
+  }
+ }
+ liveRunningBytes=runningBytesNow;
+ if(running){
+  auto now=std::chrono::steady_clock::now();
+  uint64_t totalLive=telemetry.totalExtractedBytes+liveRunningBytes;
+  if(lastSpeedSampleAt.time_since_epoch().count()==0){lastSpeedSampleAt=now;lastSpeedSampleBytes=totalLive;}
+  else{
+   auto dtMs=std::chrono::duration_cast<std::chrono::milliseconds>(now-lastSpeedSampleAt).count();
+   if(dtMs>=400&&totalLive>=lastSpeedSampleBytes){
+    uint64_t instBps=(totalLive-lastSpeedSampleBytes)*1000/uint64_t(dtMs);
+    liveSpeedBps=liveSpeedBps?(liveSpeedBps*6+instBps*4)/10:instBps;
+    if(liveSpeedBps>telemetry.peakSpeedBps)telemetry.peakSpeedBps=liveSpeedBps;
+    lastSpeedSampleAt=now;lastSpeedSampleBytes=totalLive;
+   }
+  }
+ }else{liveSpeedBps=0;}
+ if(telemetryDirty)saveTelemetry(false);
+
+ if(select){auto target=std::find_if(snapshot.begin(),snapshot.end(),[&](const auto& t){return t.id==select;});if(target!=snapshot.end()&&taskView.matches(*target)){selection.ids={select};selection.focus=selection.anchor=select;}else select=0;}
  selection=restoreSelection(snapshot,selection);std::vector<size_t> visible;std::wstring activeCaption;int activePercent=-1;activeTaskId=0;unsigned runningCount=0,knownPercent=0;int percentSum=0;
  for(size_t i=0;i<snapshot.size();++i){const auto& task=snapshot[i];if(taskView.matches(task))visible.push_back(i);if(task.state==State::Running){++runningCount;if(!activeTaskId){activeTaskId=task.id;activeCaption=taskName(task)+L" · "+task.phase;}if(task.percent>=0){percentSum+=task.percent;++knownPercent;}}}
  if(knownPercent)activePercent=percentSum/int(knownPercent);
  bool unchanged=visible.size()==rows.size();if(unchanged)for(size_t i=0;i<visible.size();++i)if(rows[i].task.id!=snapshot[visible[i]].id){unchanged=false;break;}
+ bool stateChanged=false;
  if(unchanged&&!select){
   for(size_t i=0;i<visible.size();++i){auto& current=snapshot[visible[i]];const auto& old=rows[i].task;
+   if(old.state!=current.state)stateChanged=true;
    if(old.state!=current.state||old.phase!=current.phase||old.percent!=current.percent||old.action!=current.action||old.files!=current.files||old.manualVolumes!=current.manualVolumes||old.allowContainer!=current.allowContainer||old.paused!=current.paused||old.settings!=current.settings||old.result.output!=current.result.output||old.result.note!=current.result.note||old.result.status!=current.result.status){rows[i]=makeRow(std::move(current));ListView_RedrawItems(list,int(i),int(i));}
   }
  }else{
+  stateChanged=true;
   rows.clear();rows.reserve(visible.size());for(auto index:visible)rows.push_back(makeRow(std::move(snapshot[index])));
   refreshing=true;{TableRedraw redraw(list);ListView_SetItemCountEx(list,int(rows.size()),LVSICF_NOSCROLL|LVSICF_NOINVALIDATEALL);ListView_SetItemState(list,-1,0,LVIS_SELECTED|LVIS_FOCUSED);
   std::set<uint64_t> selected(selection.ids.begin(),selection.ids.end());int focusRow=-1,topRow=-1,anchorRow=-1;
@@ -569,9 +799,26 @@ void refresh(uint64_t select){
   if(select&&focusRow>=0){ListView_EnsureVisible(list,focusRow,FALSE);}else if(topRow>=0){ListView_EnsureVisible(list,topRow,FALSE);}
   }refreshing=false;InvalidateRect(list,nullptr,FALSE);
  }
- fitTable(list,Page::Queue);currentPhase=std::move(activeCaption);if(!currentPhase.empty())setProgress(activePercent,true);updateControls();if(select&&GetFocus()==list)revealFocus();
+ currentPhase=std::move(activeCaption);
+ if(!currentPhase.empty())setProgress(activePercent,true);
+ if(stateChanged||!unchanged||select){
+  updateControls();
+  if(currentPage==Page::Queue){
+   RECT summaryInv{0,px(140),listCardRect.right?listCardRect.right:px(600),listCardRect.top?listCardRect.top:px(200)};
+   InvalidateRect(window,&summaryInv,FALSE);
+  }
+ }else{
+  // Fast zero-stutter progress-only tick: NEVER relayout or fitTable!
+  updatePhaseCaption();
+  if(currentPage==Page::Queue&&inspectorCardRect.right>inspectorCardRect.left)InvalidateRect(window,&inspectorCardRect,FALSE);
+ }
+ if(select&&GetFocus()==list)revealFocus();
 }
-void flushUpdates(){KillTimer(window,QueueRefreshTimer);if(!backgroundUpdates.take().empty())refresh();}
+void flushUpdates(){
+ queueTimerArmed=false;
+ KillTimer(window,QueueRefreshTimer);
+ if(!backgroundUpdates.take().empty())refresh();
+}
 
 std::vector<fs::path> chooseFiles(const wchar_t* title=L"添加文件",const wchar_t* filter=L"所有文件\0*.*\0",bool multiple=true){
  std::vector<wchar_t> buffer(65536);OPENFILENAMEW ofn{sizeof(ofn)};ofn.hwndOwner=window;ofn.lpstrTitle=title;ofn.lpstrFilter=filter;ofn.lpstrFile=buffer.data();ofn.nMaxFile=DWORD(buffer.size());ofn.Flags=OFN_EXPLORER|(multiple?OFN_ALLOWMULTISELECT:0)|OFN_FILEMUSTEXIST|OFN_NOCHANGEDIR;
@@ -612,7 +859,10 @@ unsigned addFiles(const std::vector<fs::path>& files,bool navigate=true){
 void postUpdate(uint64_t id){if(backgroundUpdates.add(id))PostMessageW(window,WM_QUEUE_UPDATE,0,0);}
 void start(){
  if(running||!queue.counts().waiting)return;auto options=applySettings(Options{},batchSettings());options.password=text(batchEdit);options.smartFolder=true;
- stopped=false;pauseAfterCurrent=false;running=true;currentPhase.clear();updateControls();feedback(L"按队列顺序处理，运行中仍可添加文件。");focusAndReveal(list);worker=std::jthread([options]{
+ stopped=false;pauseAfterCurrent=false;running=true;currentPhase.clear();
+ batchStart=std::chrono::steady_clock::now();batchTimingActive=true;
+ lastSpeedSampleAt=batchStart;lastSpeedSampleBytes=telemetry.totalExtractedBytes;liveRunningBytes=0;liveSpeedBps=0;
+ updateControls();syncTaskbarProgress();feedback(L"按队列顺序处理，运行中仍可添加文件。");focusAndReveal(list);worker=std::jthread([options]{
   CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
   try{Engine engine(*book);unsigned jobs=std::clamp(std::thread::hardware_concurrency()/2,2u,4u);runQueue(queue,engine,options,[]{return stopped.load();},postUpdate,[]{return pauseAfterCurrent.load();},jobs);
   }catch(const std::exception& e){auto error=new std::wstring(errorText(e));if(!PostMessageW(window,WM_FINISHED,1,reinterpret_cast<LPARAM>(error)))delete error;CoUninitialize();return;}
@@ -794,23 +1044,30 @@ void dropFeedback(bool active,unsigned count){
 void paint(){
  PAINTSTRUCT ps;auto screenDc=BeginPaint(window,&ps);RECT client;GetClientRect(window,&client);
  int cw=std::max(1,int(client.right)),ch=std::max(1,int(client.bottom));
- auto dc=CreateCompatibleDC(screenDc);auto bmp=CreateCompatibleBitmap(screenDc,cw,ch);auto oldBmp=SelectObject(dc,bmp);
- FillRect(dc,&client,background);SetViewportOrgEx(dc,-px(scrollX),-px(scrollY),nullptr);SetBkMode(dc,TRANSPARENT);auto l=currentLayout();int w=l.width,h=l.height;
+ gdi.init();
+ HDC dc=gdi.ensureBack(screenDc,cw,ch);
+ RECT paintRc=ps.rcPaint;
+ if(IsRectEmpty(&paintRc))paintRc=client;
+ SaveDC(dc);
+ IntersectClipRect(dc,paintRc.left,paintRc.top,paintRc.right,paintRc.bottom);
+ FillRect(dc,&paintRc,gdi.canvas);
+ SetViewportOrgEx(dc,-px(scrollX),-px(scrollY),nullptr);SetBkMode(dc,TRANSPARENT);auto l=currentLayout();int w=l.width,h=l.height;
  auto write=[&](int x,int y,int width,int height,const std::wstring& value,HFONT face,COLORREF color,UINT flags=DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS){auto old=SelectObject(dc,face);SetTextColor(dc,color);RECT r{px(x),px(y),px(x+width),px(y+height)};DrawTextW(dc,value.c_str(),-1,&r,flags);SelectObject(dc,old);};
 
- // Header: Brand icon + Warm Human Tagline
- if(iconHero)DrawIconEx(dc,px(26),px(20),iconHero,px(44),px(44),0,nullptr,DI_NORMAL);
- write(80,18,150,30,L"T解压",titleFont,ColInk);
- auto counts=queue.counts();
- std::wstring tagline=dragHover?(L"松开手，立刻接住这 "+std::to_wstring(dragCount)+L" 项"):running?L"正在并行加速，喝口水的功夫就好":counts.attention?L"有几项需要你搭把手":counts.done&&!counts.waiting?L"搞定了，干干净净":L"拖进来，剩下的交给我";
- write(81,48,162,18,tagline,smallFont,dragHover?ColOrange:ColInkSoft);
+ // Header: Brand icon + Warm Human Tagline (uses UI-thread cachedCounts — zero mutex lock in WM_PAINT!)
+ const auto& counts=cachedCounts;
+ if(paintRc.top<px(82)){
+  if(iconHero)DrawIconEx(dc,px(26),px(20),iconHero,px(44),px(44),0,nullptr,DI_NORMAL);
+  write(80,18,150,30,L"T解压",titleFont,ColInk);
+  std::wstring tagline=dragHover?(L"松开手，立刻接住这 "+std::to_wstring(dragCount)+L" 项"):running?L"正在并行加速，喝口水的功夫就好":counts.attention?L"有几项需要你搭把手":counts.done&&!counts.waiting?L"搞定了，干干净净":L"拖进来，剩下的交给我";
+  write(81,48,162,18,tagline,smallFont,dragHover?ColOrange:ColInkSoft);
+ }
 
  auto drawCard=[&](const RECT& cr,int rad){
   if(cr.right<=cr.left||cr.bottom<=cr.top)return;
-  auto cPen=CreatePen(PS_SOLID,1,ColBorder);
-  auto ob=SelectObject(dc,surfaceBrush);auto op=SelectObject(dc,cPen);
+  auto ob=SelectObject(dc,gdi.surface);auto op=SelectObject(dc,gdi.border);
   RoundRect(dc,cr.left,cr.top,cr.right,cr.bottom,px(rad),px(rad));
-  SelectObject(dc,ob);SelectObject(dc,op);DeleteObject(cPen);
+  SelectObject(dc,ob);SelectObject(dc,op);
  };
 
  if(currentPage==Page::Queue){
@@ -823,14 +1080,21 @@ void paint(){
    std::wstring summary=L"共 "+std::to_wstring(total)+L" 项 · "+countSummary(counts);
    if(!taskView.unfiltered())summary=L"显示 "+std::to_wstring(rows.size())+L" / "+std::to_wstring(total)+L" 项 · "+countSummary(counts);
    write(28,summaryY,std::max(120,leftW-104),22,summary,smallFont,ColInkSoft);
+  }else{
+   // Empty-queue lifetime telemetry pill below DropZone
+   int barY=h-78-44;
+   std::wstring life=L"历史看板 · 总解压量 "+formatBytes(liveTotalBytes())+L" · 总时长 "+formatDuration(liveTotalMs())+L" · 累计完成 "+std::to_wstring(telemetry.totalCompletedTasks)+L" 项";
+   if(telemetry.totalExtractMs>=1000)life+=L" · 均速 "+formatSpeed(telemetry.totalExtractedBytes*1000/telemetry.totalExtractMs);
+   write(28,barY,w-56,28,life,smallFont,ColInkSoft,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
   }
   // Elevated rounded white ceramic card frames (Left Queue + Right Inspector + Options)
   drawCard(listCardRect,12);
   drawCard(inspectorCardRect,12);
   drawCard(drawerCardRect,12);
 
-  // Right Column: Swiss-Industrial Task Inspector / Queue Overview Content
-  if(inspectorCardRect.right>inspectorCardRect.left&&inspectorCardRect.bottom>inspectorCardRect.top){
+  // Right Column: Swiss-Industrial Task Inspector / Telemetry Dashboard Overview
+  RECT tmpHit{};
+  if(inspectorCardRect.right>inspectorCardRect.left&&inspectorCardRect.bottom>inspectorCardRect.top&&IntersectRect(&tmpHit,&paintRc,&inspectorCardRect)){
    RECT ir=inspectorCardRect;
    int pad=px(16);
    int ix=ir.left+pad,iy=ir.top+px(14),iw=std::max(1,int(ir.right-ir.left)-pad*2);
@@ -838,30 +1102,27 @@ void paint(){
    if(sel.size()==1){
     const auto& row=rows[size_t(sel.front())];
     const auto& t=row.task;
-    // Task title
     auto of=SelectObject(dc,boldFont);SetTextColor(dc,ColInk);
     RECT titleR{ix,iy,ix+iw,iy+px(24)};
     DrawTextW(dc,row.cells[0].c_str(),-1,&titleR,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
-    // Status pill badge + action subtitle
-    COLORREF pillBg=ColSurfaceMuted,pillTx=ColInkSoft;
-    if(t.state==State::Done){pillBg=RGB(220,252,231);pillTx=RGB(21,128,61);}
-    else if(t.state==State::Running){pillBg=RGB(255,237,213);pillTx=RGB(194,65,12);}
-    else if(t.state==State::Attention){pillBg=RGB(254,243,199);pillTx=RGB(180,83,9);}
+    HBRUSH pillBr=gdi.surfaceMuted;COLORREF pillTx=ColInkSoft;
+    if(t.state==State::Done){pillBr=gdi.pillDoneBg;pillTx=RGB(21,128,61);}
+    else if(t.state==State::Running){pillBr=gdi.pillRunBg;pillTx=RGB(194,65,12);}
+    else if(t.state==State::Attention){pillBr=gdi.pillAttnBg;pillTx=RGB(180,83,9);}
     int py=iy+px(30),ph=px(22);
     RECT pr{ix,py,ix+px(66),py+ph};
-    auto pb=CreateSolidBrush(pillBg);auto ob=SelectObject(dc,pb);auto np=SelectObject(dc,GetStockObject(NULL_PEN));
+    auto ob=SelectObject(dc,pillBr);auto np=SelectObject(dc,GetStockObject(NULL_PEN));
     RoundRect(dc,pr.left,pr.top,pr.right,pr.bottom,ph,ph);
-    SelectObject(dc,ob);SelectObject(dc,np);DeleteObject(pb);
+    SelectObject(dc,ob);SelectObject(dc,np);
     SelectObject(dc,smallFont);SetTextColor(dc,pillTx);
     DrawTextW(dc,row.cells[2].c_str(),-1,&pr,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
     std::wstring sub=row.cells[1]+(t.percent>=0?L" · "+std::to_wstring(t.percent)+L"%":L"");
     RECT subR{pr.right+px(10),py,ix+iw,py+ph};
     SetTextColor(dc,ColInkSoft);
     DrawTextW(dc,sub.c_str(),-1,&subR,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
-    // Subtle hairline divider below inspector header
-    auto dp=CreatePen(PS_SOLID,1,RGB(238,235,227));auto op=SelectObject(dc,dp);
+    auto op=SelectObject(dc,gdi.rowDivider);
     MoveToEx(dc,ix,iy+px(62),nullptr);LineTo(dc,ix+iw,iy+px(62));
-    SelectObject(dc,op);DeleteObject(dp);
+    SelectObject(dc,op);
     SelectObject(dc,of);
    }else if(sel.size()>1){
     auto of=SelectObject(dc,boldFont);SetTextColor(dc,ColInk);
@@ -873,15 +1134,72 @@ void paint(){
     DrawTextW(dc,L"可通过下方按钮批量重试、暂缓、统一配置专用设置或从队列移除。",-1,&r2,DT_LEFT|DT_WORDBREAK);
     SelectObject(dc,of);
    }else{
-    // Queue Overview Card with 2x2 Swiss metric tiles
+    // === Swiss Industrial Telemetry Dashboard + Queue Overview ===
     auto of=SelectObject(dc,boldFont);SetTextColor(dc,ColInk);
     RECT r1{ix,iy,ix+iw,iy+px(24)};
-    DrawTextW(dc,L"工作台概览",-1,&r1,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+    DrawTextW(dc,L"解压看板 · 工作台概览",-1,&r1,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
     SelectObject(dc,smallFont);SetTextColor(dc,ColInkSoft);
-    RECT r2{ix,iy+px(26),ix+iw,iy+px(44)};
-    DrawTextW(dc,L"点选左侧任务查看完整路径、识别结果与快捷操作",-1,&r2,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+    RECT r2{ix,iy+px(25),ix+iw,iy+px(43)};
+    std::wstring subMeta=L"累计完成 "+std::to_wstring(telemetry.totalCompletedTasks)+L" 项 · "+std::to_wstring(telemetry.totalArchives)+L" 个归档";
+    DrawTextW(dc,subMeta.c_str(),-1,&r2,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
 
-    int tileTop=iy+px(56),tileGap=px(10),tileW=(iw-tileGap)/2,tileH=px(58);
+    auto np=GetStockObject(NULL_PEN);
+    // Top Telemetry Hero Card: 总解压量 + 总时长 + 速率
+    int dashTop=iy+px(50),dashH=px(122);
+    if(dashTop+dashH<=ir.bottom-px(12)){
+     int halfGap=px(8),halfW=(iw-halfGap)/2,topTileH=px(60);
+     uint64_t totB=liveTotalBytes(),totMs=liveTotalMs();
+     uint64_t avgBps=totMs>=1000?(totB*1000/totMs):0;
+     uint64_t showSpd=running?liveSpeedBps:avgBps;
+     // Tile 1: 总解压量
+     RECT tVol{ix,dashTop,ix+halfW,dashTop+topTileH};
+     auto ob=SelectObject(dc,gdi.orangeWash);auto op=SelectObject(dc,np);
+     RoundRect(dc,tVol.left,tVol.top,tVol.right,tVol.bottom,px(10),px(10));
+     SelectObject(dc,ob);SelectObject(dc,op);
+     RECT vNum{tVol.left+px(10),tVol.top+px(8),tVol.right-px(8),tVol.top+px(34)};
+     SelectObject(dc,boldFont);SetTextColor(dc,ColOrangePress);
+     auto volStr=formatBytes(totB);
+     DrawTextW(dc,volStr.c_str(),-1,&vNum,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+     RECT vLbl{tVol.left+px(10),tVol.top+px(35),tVol.right-px(8),tVol.bottom-px(6)};
+     SelectObject(dc,smallFont);SetTextColor(dc,ColInkSoft);
+     DrawTextW(dc,L"总解压量",-1,&vLbl,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+
+     // Tile 2: 总时长
+     RECT tDur{ix+halfW+halfGap,dashTop,ix+iw,dashTop+topTileH};
+     ob=SelectObject(dc,gdi.canvas);op=SelectObject(dc,np);
+     RoundRect(dc,tDur.left,tDur.top,tDur.right,tDur.bottom,px(10),px(10));
+     SelectObject(dc,ob);SelectObject(dc,op);
+     RECT dNum{tDur.left+px(10),tDur.top+px(8),tDur.right-px(8),tDur.top+px(34)};
+     SelectObject(dc,boldFont);SetTextColor(dc,ColInk);
+     auto durStr=formatDuration(totMs);
+     DrawTextW(dc,durStr.c_str(),-1,&dNum,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+     RECT dLbl{tDur.left+px(10),tDur.top+px(35),tDur.right-px(8),tDur.bottom-px(6)};
+     SelectObject(dc,smallFont);SetTextColor(dc,ColInkSoft);
+     DrawTextW(dc,L"总时长",-1,&dLbl,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+
+     // Strip 3: 实时速率 / 历史均速 & 峰值速率
+     RECT tSpd{ix,dashTop+topTileH+px(8),ix+iw,dashTop+dashH};
+     ob=SelectObject(dc,gdi.canvas);op=SelectObject(dc,np);
+     RoundRect(dc,tSpd.left,tSpd.top,tSpd.right,tSpd.bottom,px(10),px(10));
+     SelectObject(dc,ob);SelectObject(dc,op);
+     RECT sLeft{tSpd.left+px(12),tSpd.top+px(8),tSpd.left+iw/2,tSpd.top+px(30)};
+     SelectObject(dc,boldFont);SetTextColor(dc,running?ColOrange:ColEmerald);
+     auto spdStr=formatSpeed(showSpd);
+     DrawTextW(dc,spdStr.c_str(),-1,&sLeft,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+     RECT sLbl{tSpd.left+px(12),tSpd.top+px(30),tSpd.left+iw/2,tSpd.bottom-px(6)};
+     SelectObject(dc,smallFont);SetTextColor(dc,ColInkSoft);
+     DrawTextW(dc,running?L"实时吞吐":L"历史均速",-1,&sLbl,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+     RECT pRight{tSpd.left+iw/2,tSpd.top+px(8),tSpd.right-px(10),tSpd.top+px(30)};
+     SelectObject(dc,boldFont);SetTextColor(dc,ColInk);
+     auto peakStr=formatSpeed(telemetry.peakSpeedBps);
+     DrawTextW(dc,peakStr.c_str(),-1,&pRight,DT_RIGHT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+     RECT pLbl{tSpd.left+iw/2,tSpd.top+px(30),tSpd.right-px(10),tSpd.bottom-px(6)};
+     SelectObject(dc,smallFont);SetTextColor(dc,ColInkSoft);
+     DrawTextW(dc,L"峰值速率",-1,&pLbl,DT_RIGHT|DT_VCENTER|DT_SINGLELINE);
+    }
+
+    // Compact 4-column Queue Status Row
+    int qTop=dashTop+dashH+px(12),qH=px(52),qGap=px(6),qW=(iw-qGap*3)/4;
     struct Metric{const wchar_t* label;unsigned val;COLORREF col;};
     std::array<Metric,4> metrics{{
      {L"待开始",counts.waiting,ColInk},
@@ -889,28 +1207,26 @@ void paint(){
      {L"已完成",counts.done,ColEmerald},
      {L"需处理",counts.attention,RGB(180,83,9)}
     }};
-    auto tileBr=CreateSolidBrush(ColCanvas);auto np=GetStockObject(NULL_PEN);
-    for(int i=0;i<4;++i){
-     int col=i%2,rowIdx=i/2;
-     RECT tr{ix+col*(tileW+tileGap),tileTop+rowIdx*(tileH+tileGap),ix+col*(tileW+tileGap)+tileW,tileTop+rowIdx*(tileH+tileGap)+tileH};
-     if(tr.bottom>ir.bottom-px(12))break;
-     auto ob=SelectObject(dc,tileBr);auto op=SelectObject(dc,np);
-     RoundRect(dc,tr.left,tr.top,tr.right,tr.bottom,px(10),px(10));
-     SelectObject(dc,ob);SelectObject(dc,op);
-     RECT numR{tr.left+px(12),tr.top+px(8),tr.right-px(10),tr.top+px(34)};
-     SelectObject(dc,titleFont);SetTextColor(dc,metrics[size_t(i)].col);
-     auto numStr=std::to_wstring(metrics[size_t(i)].val);
-     DrawTextW(dc,numStr.c_str(),-1,&numR,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
-     RECT lblR{tr.left+px(12),tr.top+px(36),tr.right-px(10),tr.bottom-px(6)};
-     SelectObject(dc,smallFont);SetTextColor(dc,ColInkSoft);
-     DrawTextW(dc,metrics[size_t(i)].label,-1,&lblR,DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+    if(qTop+qH<=ir.bottom-px(10)){
+     for(int i=0;i<4;++i){
+      RECT tr{ix+i*(qW+qGap),qTop,ix+i*(qW+qGap)+qW,qTop+qH};
+      auto ob=SelectObject(dc,gdi.canvas);auto op=SelectObject(dc,np);
+      RoundRect(dc,tr.left,tr.top,tr.right,tr.bottom,px(8),px(8));
+      SelectObject(dc,ob);SelectObject(dc,op);
+      RECT numR{tr.left+px(4),tr.top+px(6),tr.right-px(4),tr.top+px(28)};
+      SelectObject(dc,boldFont);SetTextColor(dc,metrics[size_t(i)].col);
+      auto numStr=std::to_wstring(metrics[size_t(i)].val);
+      DrawTextW(dc,numStr.c_str(),-1,&numR,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+      RECT lblR{tr.left+px(2),tr.top+px(29),tr.right-px(2),tr.bottom-px(4)};
+      SelectObject(dc,smallFont);SetTextColor(dc,ColInkSoft);
+      DrawTextW(dc,metrics[size_t(i)].label,-1,&lblR,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+     }
     }
-    DeleteObject(tileBr);
-    int hintY=tileTop+tileH*2+tileGap+px(14);
-    if(hintY+px(36)<ir.bottom-px(10)){
-     RECT hr{ix,hintY,ix+iw,ir.bottom-px(12)};
+    int hintY=qTop+qH+px(12);
+    if(hintY+px(32)<ir.bottom-px(8)){
+     RECT hr{ix,hintY,ix+iw,ir.bottom-px(10)};
      SelectObject(dc,smallFont);SetTextColor(dc,ColInkMuted);
-     std::wstring tip=L"快捷键：Ctrl+F 查找 · Ctrl+, 展开本批选项\n双击已完成任务可直接打开输出目录。";
+     std::wstring tip=L"Ctrl+F 查找 · Ctrl+, 本批选项 · 双击完成项打开目录";
      DrawTextW(dc,tip.c_str(),-1,&hr,DT_LEFT|DT_WORDBREAK);
     }
     SelectObject(dc,of);
@@ -918,41 +1234,38 @@ void paint(){
   }
 
   // Subtle divider above footer dock
-  auto divPen=CreatePen(PS_SOLID,1,ColBorder);auto oldP=SelectObject(dc,divPen);
+  auto oldP=SelectObject(dc,gdi.border);
   MoveToEx(dc,px(28),px(h-78),nullptr);LineTo(dc,px(w-28),px(h-78));
-  SelectObject(dc,oldP);DeleteObject(divPen);
+  SelectObject(dc,oldP);
 
-  // Custom 60fps Spring-Smoothed Pill Progress Bar
+  // Custom Spring-Smoothed Pill Progress Bar (zero GDI allocations!)
   RECT pr=customProgressRect;
-  if(pr.right>pr.left&&pr.bottom>pr.top){
+  if(pr.right>pr.left&&pr.bottom>pr.top&&IntersectRect(&tmpHit,&paintRc,&pr)){
    int radius=pr.bottom-pr.top;
-   auto trackBr=CreateSolidBrush(ColSurfaceMuted);auto nullPen=GetStockObject(NULL_PEN);
-   auto ob=SelectObject(dc,trackBr);auto op=SelectObject(dc,nullPen);
+   auto nullPen=GetStockObject(NULL_PEN);
+   auto ob=SelectObject(dc,gdi.surfaceMuted);auto op=SelectObject(dc,nullPen);
    RoundRect(dc,pr.left,pr.top,pr.right,pr.bottom,radius,radius);
    int pw=pr.right-pr.left;
    if(progressUnknown){
     float pos=0.5f+0.5f*std::sin(shimmerPhase*1.6f);
     int segW=std::max(px(48),pw/4);
     int sx=pr.left+int((pw-segW)*pos);
-    auto fillBr=CreateSolidBrush(ColOrange);SelectObject(dc,fillBr);
+    SelectObject(dc,gdi.orange);
     RoundRect(dc,sx,pr.top,sx+segW,pr.bottom,radius,radius);
-    DeleteObject(fillBr);
    }else if(displayProgress>0.1f){
     int fw=std::max(radius,int(pw*std::clamp(displayProgress/100.0f,0.0f,1.0f)));
-    COLORREF barCol=(!progressActive&&displayProgress>=99.5f)?lerpColor(ColEmerald,RGB(74,222,128),donePulse):ColOrange;
-    auto fillBr=CreateSolidBrush(barCol);SelectObject(dc,fillBr);
+    COLORREF barCol=stopped?RGB(217,119,6):(!progressActive&&displayProgress>=99.5f)?lerpColor(ColEmerald,RGB(74,222,128),donePulse):ColOrange;
+    SelectObject(dc,GetStockObject(DC_BRUSH));SetDCBrushColor(dc,barCol);
     RoundRect(dc,pr.left,pr.top,pr.left+fw,pr.bottom,radius,radius);
-    if(progressActive&&fw>px(36)){
+    if(progressActive&&!stopped&&fw>px(36)){
      float sp=0.5f+0.5f*std::sin(shimmerPhase*2.0f);
      int sw=std::min(fw/3,px(44));
      int sx=pr.left+int((fw-sw)*sp);
-     auto shimBr=CreateSolidBrush(RGB(255,182,148));SelectObject(dc,shimBr);
+     SelectObject(dc,gdi.shimmer);
      RoundRect(dc,sx,pr.top,sx+sw,pr.bottom,radius,radius);
-     DeleteObject(shimBr);
     }
-    DeleteObject(fillBr);
    }
-   SelectObject(dc,ob);SelectObject(dc,op);DeleteObject(trackBr);
+   SelectObject(dc,ob);SelectObject(dc,op);
   }
  }
  else if(currentPage==Page::Passwords){
@@ -963,9 +1276,8 @@ void paint(){
  }
  else if(currentPage==Page::Volumes){write(24,98,w-48,28,L"分卷顺序 · "+std::to_wstring(volumeEditor.files.size())+L" 卷",font,ColInk);write(24,135,w-48,24,L"按卷序排列：ZIP 的 .z01 在前、.zip 最后。可多选移动；拖入和粘贴只补充文件。",smallFont,ColInkSoft);write(420,h-126,w-444,34,L"已选 "+std::to_wstring(selectedVolumes().size())+L" 卷",smallFont,ColInkSoft);}
  else {write(24,98,w-48,28,L"任务设置 · "+std::to_wstring(taskEditor.ids.size())+L" 项",font,ColInk);write(24,138,w-48,40,L"同一队列可使用不同处理方式。“保存设置”保留当前状态；“保存并待开始”准备所选任务，仍需手动开始。",smallFont,ColInkSoft,DT_LEFT|DT_WORDBREAK);}
- SetViewportOrgEx(dc,0,0,nullptr);
- BitBlt(screenDc,0,0,cw,ch,dc,0,0,SRCCOPY);
- SelectObject(dc,oldBmp);DeleteObject(bmp);DeleteDC(dc);
+ RestoreDC(dc,-1);
+ BitBlt(screenDc,paintRc.left,paintRc.top,paintRc.right-paintRc.left,paintRc.bottom-paintRc.top,dc,paintRc.left,paintRc.top,SRCCOPY);
  EndPaint(window,&ps);
 }
 void drawButton(DRAWITEMSTRUCT* item){
@@ -979,12 +1291,13 @@ void drawButton(DRAWITEMSTRUCT* item){
  bool pressed=(item->itemState&ODS_SELECTED)!=0;
  float hv=btnHoverAnim.contains(item->hwndItem)?btnHoverAnim[item->hwndItem]:0.0f;
 
- // Double-buffer button draw for zero flicker
+ // Persistent scratch double-buffer (zero per-draw bitmap alloc!)
  RECT rc=item->rcItem;int bw=std::max(1,int(rc.right-rc.left)),bh=std::max(1,int(rc.bottom-rc.top));
- auto memDc=CreateCompatibleDC(item->hDC);auto memBmp=CreateCompatibleBitmap(item->hDC,bw,bh);auto oldBmp=SelectObject(memDc,memBmp);
+ gdi.init();
+ HDC memDc=gdi.ensureBtn(item->hDC,bw,bh);
  RECT local{0,0,bw,bh};
  bool onWhiteCard=(currentPage==Page::Queue&&(id==OpenOutput||id==NextStep||id==Retry||id==HoldTask||id==ConfigureTask||id==Remove||id==Choose||id==Reset))||(currentPage==Page::Passwords&&(id==SavePasswords||id==ImportPasswords||id==UsePassword));
- FillRect(memDc,&local,onWhiteCard?surfaceBrush:background);
+ FillRect(memDc,&local,onWhiteCard?gdi.surface:gdi.canvas);
 
  COLORREF bgCol=ColSurface,bdCol=ColBorder,txCol=ColInk;
  int radius=px(10);
@@ -1013,9 +1326,18 @@ void drawButton(DRAWITEMSTRUCT* item){
   txCol=ColInk;
  }
 
- auto fill=CreateSolidBrush(bgCol);
- auto pen=CreatePen(drop&&!dragHover?PS_DASH:PS_SOLID,px(drop&&(dragHover||hv>0.2f)?2:1),bdCol);
- auto oldB=SelectObject(memDc,fill);auto oldP=SelectObject(memDc,pen);
+ auto oldB=SelectObject(memDc,GetStockObject(DC_BRUSH));SetDCBrushColor(memDc,bgCol);
+ HPEN customPen=nullptr;
+ HGDIOBJ oldP=nullptr;
+ if(drop&&!dragHover){
+  customPen=CreatePen(PS_DASH,px(hv>0.2f?2:1),bdCol);
+  oldP=SelectObject(memDc,customPen);
+ }else if(drop&&dragHover){
+  customPen=CreatePen(PS_SOLID,px(2),bdCol);
+  oldP=SelectObject(memDc,customPen);
+ }else{
+  oldP=SelectObject(memDc,GetStockObject(DC_PEN));SetDCPenColor(memDc,bdCol);
+ }
  auto oldF=SelectObject(memDc,(primary||tabActive)?boldFont:font);
  SetBkMode(memDc,TRANSPARENT);
  RoundRect(memDc,1,1,bw-1,bh-1,radius,radius);
@@ -1042,8 +1364,23 @@ void drawButton(DRAWITEMSTRUCT* item){
   RECT fr=local;InflateRect(&fr,-px(4),-px(4));DrawFocusRect(memDc,&fr);
  }
  BitBlt(item->hDC,rc.left,rc.top,bw,bh,memDc,0,0,SRCCOPY);
- SelectObject(memDc,oldF);SelectObject(memDc,oldB);SelectObject(memDc,oldP);SelectObject(memDc,oldBmp);
- DeleteObject(fill);DeleteObject(pen);DeleteObject(memBmp);DeleteDC(memDc);
+ SelectObject(memDc,oldF);SelectObject(memDc,oldB);SelectObject(memDc,oldP);
+ if(customPen)DeleteObject(customPen);
+}
+LRESULT CALLBACK listHoverProc(HWND h,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR){
+ if(msg==WM_MOUSEMOVE){
+  LVHITTESTINFO hit{};hit.pt={GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+  int row=ListView_HitTest(h,&hit);
+  if(row!=hoveredRow){
+   int old=hoveredRow;hoveredRow=row;
+   if(old>=0)ListView_RedrawItems(h,old,old);
+   if(hoveredRow>=0)ListView_RedrawItems(h,hoveredRow,hoveredRow);
+   TRACKMOUSEEVENT tme{sizeof(tme),TME_LEAVE,h,0};TrackMouseEvent(&tme);
+  }
+ }else if(msg==WM_MOUSELEAVE){
+  if(hoveredRow>=0){int old=hoveredRow;hoveredRow=-1;ListView_RedrawItems(h,old,old);}
+ }
+ return DefSubclassProc(h,msg,wp,lp);
 }
 HWND table(Id id,const std::vector<const wchar_t*>& titles,bool single){auto h=control(WC_LISTVIEWW,L"",LVS_REPORT|LVS_OWNERDATA|LVS_SHOWSELALWAYS|(single?LVS_SINGLESEL:0),id);ListView_SetExtendedListViewStyle(h,LVS_EX_FULLROWSELECT|LVS_EX_DOUBLEBUFFER|LVS_EX_LABELTIP);for(size_t i=0;i<titles.size();++i){LVCOLUMNW c{};c.mask=LVCF_TEXT|LVCF_WIDTH;c.pszText=const_cast<wchar_t*>(titles[i]);c.cx=px(160);ListView_InsertColumn(h,int(i),&c);}SetWindowTheme(h,L"Explorer",nullptr);return h;}
 LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
@@ -1052,14 +1389,15 @@ LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
   auto payload=reinterpret_cast<const COPYDATASTRUCT*>(lp);if(!workspaceReady||closing||!payload||payload->dwData!=OpenFilesMessage)return FALSE;
   try{auto files=decodeOpenFiles(payload->lpData,payload->cbData);if(!files.empty())addFiles(files,IsWindowEnabled(hwnd)&&!taskMenuOpen);activateWorkspace(hwnd);return TRUE;}catch(const std::exception& e){feedback(L"文件打开请求未全部接收："+errorText(e));return FALSE;}
  }
- case WM_CREATE:{window=hwnd;dpi=GetDpiForWindow(hwnd);applyModernDwm(hwnd);updateFonts();updateIcons();
+ case WM_CREATE:{window=hwnd;dpi=GetDpiForWindow(hwnd);gdi.init();loadTelemetry();applyModernDwm(hwnd);updateFonts();updateIcons();
+  if(SUCCEEDED(CoCreateInstance(CLSID_TaskbarList,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&taskbarList))))taskbarList->HrInit();
   for(auto [label,id]:std::initializer_list<std::pair<const wchar_t*,Id>>{{L"解压队列",QueueTab},{L"密码本",PasswordTab},{L"+ 添加",Add},{L"添加文件夹…",AddFolder},{L"分卷顺序…",Volumes},{L"⋯",Tools},{L"粘贴文件",PasteFiles},{L"新建压缩包 ▾",Create},{L"移除",Remove},{L"上移",Up},{L"下移",Down},{L"重试",Retry},{L"下一步",NextStep},{L"设置",ConfigureTask},{L"暂缓",HoldTask},{L"选择目录…",Choose},{L"原包目录",Reset},{L"打开结果",OpenOutput},{L"开始解压",Start},{L"停止",Cancel}}){auto h=button(label,id);if(id!=QueueTab&&id!=PasswordTab)queueControls.push_back(h);}
   btnToggleSearch=button(L"查找",IdToggleSearch);queueControls.push_back(btnToggleSearch);
   btnToggleOptions=button(L"选项",IdToggleOptions);queueControls.push_back(btnToggleOptions);
   btnQuickClearDone=button(L"清空已完成",IdQuickClearDone);queueControls.push_back(btnQuickClearDone);
   auto queueSearch=control(WC_EDITW,L"",ES_AUTOHSCROLL,QueueSearch);queueControls.push_back(queueSearch);SendMessageW(queueSearch,EM_SETCUEBANNER,TRUE,reinterpret_cast<LPARAM>(L"查找文件名或路径 · Ctrl+F"));queueControls.push_back(button(L"重置",SearchClear));
   auto filter=control(WC_COMBOBOXW,L"",CBS_DROPDOWNLIST|CBS_HASSTRINGS|WS_VSCROLL,QueueFilter);queueControls.push_back(filter);for(const auto* label:TaskFilterNames)SendMessageW(filter,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(label));SendMessageW(filter,CB_SETCURSEL,0,0);
-  queueControls.push_back(button(L"拖入文件或文件夹，或点击添加",DropZone));list=table(List,{L"文件 / 任务",L"操作",L"状态",L"阶段",L"说明"},false);queueControls.push_back(list);
+  queueControls.push_back(button(L"拖入文件或文件夹，或点击添加",DropZone));list=table(List,{L"文件 / 任务",L"操作",L"状态",L"阶段",L"说明"},false);SetWindowSubclass(list,listHoverProc,2,0);queueControls.push_back(list);
   {auto td=CreateWindowExW(0,WC_EDITW,L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_READONLY|ES_MULTILINE|ES_AUTOVSCROLL|WS_VSCROLL,0,0,0,0,window,reinterpret_cast<HMENU>(TaskDetails),GetModuleHandleW(nullptr),nullptr);SendMessageW(td,WM_SETFONT,reinterpret_cast<WPARAM>(smallFont),TRUE);queueControls.push_back(td);}
   queueControls.push_back(control(WC_STATICW,L"本批输出",0,DirectoryLabel));directoryEdit=control(WC_EDITW,L"原包所在目录 · 创建同名文件夹，重名自动改名",ES_AUTOHSCROLL|ES_READONLY,Directory);queueControls.push_back(directoryEdit);
   queueControls.push_back(control(WC_STATICW,L"本批密码（可选）",0,BatchLabel));batchEdit=control(WC_EDITW,L"",ES_PASSWORD|ES_AUTOHSCROLL,BatchPassword);queueControls.push_back(batchEdit);SendMessageW(batchEdit,EM_SETCUEBANNER,TRUE,reinterpret_cast<LPARAM>(L"优先尝试这个密码"));
@@ -1094,9 +1432,17 @@ LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
   auto page=startupWorkspace.page;if(page==Page::Volumes&&!volumeEditor.active)page=Page::Queue;if(page==Page::TaskSettings&&!taskEditor.active)page=Page::Queue;
   if(page==Page::Volumes)refreshVolumes({},true);applyRowHeights();showPage(page);workspaceReady=true;SetTimer(hwnd,WorkspaceTimer,1000,nullptr);
   if(!startupNotice.empty())feedback(startupNotice);else if(workspaceLoaded)feedback(L"已恢复工作台 "+std::to_wstring(queue.counts().total())+L" 项。未完成任务不会自动执行；上次处理中断的任务可重试。");return 0;}
- case WM_SIZE:if(wp!=SIZE_MINIMIZED&&!layingOut){workspaceChanged();layout();revealFocus();}return 0;
+ case WM_SIZE:if(wp!=SIZE_MINIMIZED&&!layingOut){workspaceChanged();layout();revealFocus();if(running)ensureAnimTimer(33);}return 0;
  case WM_VSCROLL:case WM_HSCROLL:{int bar=msg==WM_VSCROLL?SB_VERT:SB_HORZ;SCROLLINFO info{sizeof(info),SIF_ALL};GetScrollInfo(hwnd,bar,&info);int value=info.nPos;switch(LOWORD(wp)){case SB_LINEUP:value-=32;break;case SB_LINEDOWN:value+=32;break;case SB_PAGEUP:value-=int(info.nPage)*3/4;break;case SB_PAGEDOWN:value+=int(info.nPage)*3/4;break;case SB_THUMBTRACK:value=info.nTrackPos;break;case SB_TOP:value=info.nMin;break;case SB_BOTTOM:value=info.nMax;break;}scrollView(bar,value);return 0;}
- case WM_MOUSEWHEEL:scrollView(SB_VERT,scrollY-GET_WHEEL_DELTA_WPARAM(wp)*48/WHEEL_DELTA);return 0;
+ case WM_MOUSEWHEEL:{
+  POINT pt{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+  HWND target=WindowFromPoint(pt);
+  if(target==list||target==passwordList||target==volumeList||target==GetDlgItem(hwnd,TaskDetails))break;
+  SCROLLBARINFO info{sizeof(info)};
+  if(GetScrollBarInfo(hwnd,OBJID_VSCROLL,&info)&&!(info.rgstate[0]&STATE_SYSTEM_INVISIBLE))
+   scrollView(SB_VERT,scrollY-GET_WHEEL_DELTA_WPARAM(wp)*48/WHEEL_DELTA);
+  return 0;
+ }
  case WM_DPICHANGED:workspaceChanged();dpi=HIWORD(wp);updateFonts();updateIcons();applyRowHeights();{auto r=reinterpret_cast<RECT*>(lp);SetWindowPos(hwnd,nullptr,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOZORDER|SWP_NOACTIVATE);}layout();revealFocus();return 0;
  case WM_GETMINMAXINFO:{MONITORINFO monitor{sizeof(monitor)};GetMonitorInfoW(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST),&monitor);auto info=reinterpret_cast<MINMAXINFO*>(lp);info->ptMinTrackSize={std::min<LONG>(px(920),monitor.rcWork.right-monitor.rcWork.left-px(24)),std::min<LONG>(px(620),monitor.rcWork.bottom-monitor.rcWork.top-px(24))};return 0;}
  case WM_ERASEBKGND:return 1;
@@ -1111,9 +1457,24 @@ LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
  case WM_PAINT:paint();return 0;
  case WM_DRAWITEM:if(reinterpret_cast<DRAWITEMSTRUCT*>(lp)->CtlType==ODT_BUTTON){drawButton(reinterpret_cast<DRAWITEMSTRUCT*>(lp));return TRUE;}break;
  case WM_DROPFILES:{auto drop=reinterpret_cast<HDROP>(wp);auto files=pathsFromDrop(drop);DragFinish(drop);try{receiveFiles(files);}catch(const std::exception& e){message(errorText(e));}return 0;}
- case WM_QUEUE_UPDATE:if(!SetTimer(hwnd,QueueRefreshTimer,90,nullptr))flushUpdates();return 0;
- case WM_TIMER:if(wp==AnimTimer){tickAnimations();return 0;}if(wp==WorkspaceTimer){try{if(running)updatePhaseCaption();checkWorkspaceSave();}catch(const std::exception& e){feedback(L"工作台快照未能保存："+errorText(e));}return 0;}if(wp==QueueRefreshTimer){flushUpdates();return 0;}if(wp==PasswordPreviewTimer){KillTimer(hwnd,PasswordPreviewTimer);updatePasswordPreview();return 0;}break;
- case WM_FINISHED:{KillTimer(hwnd,QueueRefreshTimer);backgroundUpdates.take();running=false;currentPhase.clear();auto counts=queue.counts();if(stopped||!counts.waiting)pauseAfterCurrent=false;bool allClean=!wp&&!stopped&&!counts.attention&&!counts.waiting&&!counts.paused;setProgress(allClean?100:0,false);if(allClean){donePulse=1.0f;ensureAnimTimer();}if(closing){if(wp)delete reinterpret_cast<std::wstring*>(lp);if(saveBeforeExit())DestroyWindow(hwnd);else {closing=false;refresh();}return 0;}refresh();if(!wp&&!stopped&&!pauseAfterCurrent&&counts.waiting){start();requestWorkspaceSave(true);return 0;}if(wp){std::unique_ptr<std::wstring> error(reinterpret_cast<std::wstring*>(lp));feedback(*error);}else feedback(stopped?L"已停止，未完成项留在队列。":pauseAfterCurrent?L"当前项已结束，批次已暂停。":allClean?L"全部搞定！双击已完成项即可直达结果文件夹。":L"本轮已结束 · "+countSummary(queue.counts()));if(currentPage==Page::Passwords){refreshPasswords();updatePasswordPreview();}requestWorkspaceSave(true);return 0;}
+ case WM_QUEUE_UPDATE:if(!queueTimerArmed){queueTimerArmed=true;if(!SetTimer(hwnd,QueueRefreshTimer,100,nullptr)){queueTimerArmed=false;flushUpdates();}}return 0;
+ case WM_TIMER:if(wp==AnimTimer){tickAnimations();return 0;}if(wp==WorkspaceTimer){try{if(running){updatePhaseCaption();if(currentPage==Page::Queue&&inspectorCardRect.right>inspectorCardRect.left)InvalidateRect(window,&inspectorCardRect,FALSE);}checkWorkspaceSave();}catch(const std::exception& e){feedback(L"工作台快照未能保存："+errorText(e));}return 0;}if(wp==QueueRefreshTimer){flushUpdates();return 0;}if(wp==PasswordPreviewTimer){KillTimer(hwnd,PasswordPreviewTimer);updatePasswordPreview();return 0;}break;
+ case WM_FINISHED:{
+  queueTimerArmed=false;KillTimer(hwnd,QueueRefreshTimer);backgroundUpdates.take();
+  if(batchTimingActive){
+   auto ms=uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-batchStart).count());
+   telemetry.totalExtractMs+=ms;batchTimingActive=false;
+  }
+  running=false;currentPhase.clear();
+  // Account any remaining completed tasks before saving telemetry
+  for(const auto& t:queue.snapshot()){
+   if(t.state==State::Done&&accountedTasks.insert(t.id).second&&(t.action==Action::Extract||t.action==Action::Restore)){
+    uint64_t b=t.result.bytes?t.result.bytes:t.progressDone;
+    telemetry.totalExtractedBytes+=b;++telemetry.totalCompletedTasks;telemetry.totalArchives+=std::max(1u,t.result.archives);
+   }
+  }
+  liveRunningBytes=0;liveSpeedBps=0;saveTelemetry(true);
+  auto counts=queue.counts();if(stopped||!counts.waiting)pauseAfterCurrent=false;bool allClean=!wp&&!stopped&&!counts.attention&&!counts.waiting&&!counts.paused;setProgress(allClean?100:0,false);if(allClean){donePulse=1.0f;ensureAnimTimer(16);}if(closing){if(wp)delete reinterpret_cast<std::wstring*>(lp);if(saveBeforeExit())DestroyWindow(hwnd);else {closing=false;refresh();}return 0;}refresh();syncTaskbarProgress();if(!wp&&!stopped&&!pauseAfterCurrent&&counts.waiting){start();requestWorkspaceSave(true);return 0;}if(wp){std::unique_ptr<std::wstring> error(reinterpret_cast<std::wstring*>(lp));feedback(*error);}else feedback(stopped?L"已停止，未完成项留在队列。":pauseAfterCurrent?L"当前项已结束，批次已暂停。":allClean?L"全部搞定！双击已完成项即可直达结果文件夹。":L"本轮已结束 · "+countSummary(queue.counts()));if(currentPage==Page::Passwords){refreshPasswords();updatePasswordPreview();}requestWorkspaceSave(true);return 0;}
  case WM_CONTEXTMENU:if(reinterpret_cast<HWND>(wp)==list){
   POINT anchor{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
   if(anchor.x==-1&&anchor.y==-1){int index=ListView_GetNextItem(list,-1,LVNI_FOCUSED);RECT r{};if(index>=0){ListView_EnsureVisible(list,index,FALSE);ListView_GetItemRect(list,index,&r,LVIR_BOUNDS);}else GetClientRect(list,&r);anchor={r.left+px(16),index>=0?r.bottom:r.top+px(24)};ClientToScreen(list,&anchor);}
@@ -1150,34 +1511,34 @@ LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     if(idx>=rows.size())return CDRF_DODEFAULT;
     const auto& row=rows[idx];
     bool sel=(ListView_GetItemState(list,int(idx),LVIS_SELECTED)&LVIS_SELECTED)!=0;
+    bool hov=(int(idx)==hoveredRow);
     RECT rc{};ListView_GetSubItemRect(list,int(idx),col,LVIR_BOUNDS,&rc);
     if(col==0&&rc.right>rc.left){RECT full{};ListView_GetItemRect(list,int(idx),&full,LVIR_BOUNDS);rc.left=full.left;}
     HDC dc=cd->nmcd.hdc;
-    COLORREF bg=sel?ColOrangeWash:(idx%2?RGB(251,250,247):ColSurface);
-    auto br=CreateSolidBrush(bg);FillRect(dc,&rc,br);DeleteObject(br);
-    // Crisp hairline divider at bottom of row
-    auto divP=CreatePen(PS_SOLID,1,RGB(238,235,227));auto op=SelectObject(dc,divP);
+    HBRUSH rowBr=sel?gdi.orangeWash:(hov?gdi.rowHover:(idx%2?gdi.rowAlt:gdi.surface));
+    FillRect(dc,&rc,rowBr);
+    // Crisp hairline divider at bottom of row (zero GDI allocation!)
+    auto op=SelectObject(dc,gdi.rowDivider);
     MoveToEx(dc,rc.left,rc.bottom-1,nullptr);LineTo(dc,rc.right,rc.bottom-1);
-    SelectObject(dc,op);DeleteObject(divP);
+    SelectObject(dc,op);
     // Warm orange left accent bar on selected row
     if(sel&&col==0){
      RECT bar{rc.left,rc.top+px(4),rc.left+px(3),rc.bottom-px(5)};
-     auto acc=CreateSolidBrush(ColOrange);FillRect(dc,&bar,acc);DeleteObject(acc);
+     FillRect(dc,&bar,gdi.orange);
     }
     SetBkMode(dc,TRANSPARENT);
     if(col==2){
-     // Color-coded modern status pill badge
-     COLORREF pillBg=ColSurfaceMuted,pillTx=ColInkSoft;
-     if(row.task.state==State::Done){pillBg=RGB(220,252,231);pillTx=RGB(21,128,61);}
-     else if(row.task.state==State::Running){pillBg=RGB(255,237,213);pillTx=RGB(194,65,12);}
-     else if(row.task.state==State::Attention){pillBg=RGB(254,243,199);pillTx=RGB(180,83,9);}
-     else if(row.task.paused){pillBg=RGB(238,236,229);pillTx=ColInkSoft;}
+     // Color-coded modern status pill badge (cached GDI brushes!)
+     HBRUSH pillBr=gdi.surfaceMuted;COLORREF pillTx=ColInkSoft;
+     if(row.task.state==State::Done){pillBr=gdi.pillDoneBg;pillTx=RGB(21,128,61);}
+     else if(row.task.state==State::Running){pillBr=gdi.pillRunBg;pillTx=RGB(194,65,12);}
+     else if(row.task.state==State::Attention){pillBr=gdi.pillAttnBg;pillTx=RGB(180,83,9);}
      int ph=px(22),py=(rc.top+rc.bottom-ph)/2;
      RECT pr{rc.left+px(6),py,std::min(rc.right-px(6),rc.left+px(74)),py+ph};
      if(pr.right>pr.left+px(12)){
-      auto pb=CreateSolidBrush(pillBg);auto ob=SelectObject(dc,pb);auto np=SelectObject(dc,GetStockObject(NULL_PEN));
+      auto ob=SelectObject(dc,pillBr);auto np=SelectObject(dc,GetStockObject(NULL_PEN));
       RoundRect(dc,pr.left,pr.top,pr.right,pr.bottom,ph,ph);
-      SelectObject(dc,ob);SelectObject(dc,np);DeleteObject(pb);
+      SelectObject(dc,ob);SelectObject(dc,np);
       auto of=SelectObject(dc,smallFont);SetTextColor(dc,pillTx);
       DrawTextW(dc,row.cells[2].c_str(),-1,&pr,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
       SelectObject(dc,of);
@@ -1185,16 +1546,21 @@ LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
      return CDRF_SKIPDEFAULT;
     }
     if(col==3&&row.task.state==State::Running&&row.task.percent>=0){
-     // Inline mini orange progress pill inside row
+     // Inline mini orange progress pill + compact percentage label
+     int pctW=px(32);
      int bh=px(6),by=(rc.top+rc.bottom-bh)/2;
-     RECT tr{rc.left+px(6),by,rc.right-px(6),by+bh};
+     RECT tr{rc.left+px(6),by,rc.right-pctW-px(6),by+bh};
      if(tr.right>tr.left+px(16)){
-      auto tb=CreateSolidBrush(ColSurfaceMuted);auto ob=SelectObject(dc,tb);auto np=SelectObject(dc,GetStockObject(NULL_PEN));
+      auto ob=SelectObject(dc,gdi.surfaceMuted);auto np=SelectObject(dc,GetStockObject(NULL_PEN));
       RoundRect(dc,tr.left,tr.top,tr.right,tr.bottom,bh,bh);
       int fw=std::max(bh,int((tr.right-tr.left)*std::clamp(row.task.percent/100.0f,0.0f,1.0f)));
-      auto fb=CreateSolidBrush(ColOrange);SelectObject(dc,fb);
+      SelectObject(dc,gdi.orange);
       RoundRect(dc,tr.left,tr.top,tr.left+fw,tr.bottom,bh,bh);
-      SelectObject(dc,ob);SelectObject(dc,np);DeleteObject(tb);DeleteObject(fb);
+      SelectObject(dc,ob);SelectObject(dc,np);
+      RECT prTxt{tr.right+px(4),rc.top,rc.right-px(4),rc.bottom};
+      auto of=SelectObject(dc,smallFont);SetTextColor(dc,ColOrangePress);
+      DrawTextW(dc,row.cells[3].c_str(),-1,&prTxt,DT_RIGHT|DT_VCENTER|DT_SINGLELINE);
+      SelectObject(dc,of);
       return CDRF_SKIPDEFAULT;
      }
     }
@@ -1259,7 +1625,7 @@ LRESULT CALLBACK procedure(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
   case ClearDone:{std::vector<uint64_t> ids;for(const auto& task:queue.snapshot())if(task.state==State::Done)ids.push_back(task.id);queue.remove(ids);refresh();break;}
  }}catch(const std::exception& e){message(errorText(e));}return 0;
  case WM_CLOSE:if(closing)return 0;if(running){if(MessageBoxW(hwnd,L"停止当前操作并退出？已完成任务保留现有结果。",L"T解压",MB_YESNO|MB_ICONQUESTION)!=IDYES)return 0;if(running){stopped=true;closing=true;feedback(L"正在停止，结束后退出…");updateControls();return 0;}}closing=true;if(saveBeforeExit())DestroyWindow(hwnd);else {closing=false;refresh();}return 0;
- case WM_DESTROY:workspaceReady=false;RemovePropW(hwnd,instanceMarker.c_str());KillTimer(hwnd,WorkspaceTimer);KillTimer(hwnd,QueueRefreshTimer);KillTimer(hwnd,PasswordPreviewTimer);for(auto target:dropWindows)RevokeDragDrop(target);dropWindows.clear();for(auto icon:{iconLarge,iconSmall,iconHero})if(icon)DestroyIcon(icon);PostQuitMessage(0);return 0;
+ case WM_DESTROY:workspaceReady=false;RemovePropW(hwnd,instanceMarker.c_str());KillTimer(hwnd,AnimTimer);animRunning=false;KillTimer(hwnd,WorkspaceTimer);KillTimer(hwnd,QueueRefreshTimer);KillTimer(hwnd,PasswordPreviewTimer);saveTelemetry(true);if(taskbarList){taskbarList->Release();taskbarList=nullptr;}gdi.destroy();for(auto target:dropWindows)RevokeDragDrop(target);dropWindows.clear();for(auto icon:{iconLarge,iconSmall,iconHero})if(icon)DestroyIcon(icon);PostQuitMessage(0);return 0;
  }return DefWindowProcW(hwnd,msg,wp,lp);
 }
 }

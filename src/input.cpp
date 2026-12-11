@@ -335,12 +335,56 @@ std::wstring signature(const Input& in) {
     if (match("\x06\x22\x4D\x18",4)) return L"liz";
     if (match("MSCF",4)) return L"cab";
     if (match("MSWIM\0\0\0",8)) return L"wim";
+    if (match("!<arch>\n",8)) return L"deb";
+    if (match("\xED\xAB\xEE\xDB",4)) return L"rpm";
+    if (match("xar!",4)) return L"xar";
+    if (match("\x60\xEA",2)) return L"arj";
+    if (match("070701",6)||match("070702",6)) return L"cpio";
+    if (n>=7 && h[2]=='-' && h[3]=='l' && h[4]=='h' && h[6]=='-') return L"lzh";
     if (n>262 && !std::memcmp(h+257,"ustar",5)) return L"tar";
+    if (in.size>=0x8006) {
+        unsigned char iso[5]{};
+        if (in.read(0x8001,iso,5)==5) {
+            if (!std::memcmp(iso,"CD001",5)) return L"iso";
+            if (!std::memcmp(iso,"BEA01",5)) return L"udf";
+        }
+    }
+    if (in.size>=512) {
+        unsigned char koly[4]{};
+        if (in.read(in.size-512,koly,4)==4 && !std::memcmp(koly,"koly",4)) return L"dmg";
+    }
     return {};
+}
+static bool readRarVint(const unsigned char* p,size_t n,size_t& at,uint64_t& out){
+    out=0;unsigned shift=0;
+    while(at<n&&shift<64){
+        unsigned char b=p[at++];
+        out|=uint64_t(b&0x7Fu)<<shift;
+        if(!(b&0x80u))return true;
+        shift+=7;
+    }
+    return false;
+}
+bool isEncryptedRarHeader(const Input& input){
+    unsigned char h[64]{};
+    size_t n=input.read(0,h,sizeof(h));
+    if(n>=16&&!std::memcmp(h,"Rar!\x1A\x07\x01\x00",8)){
+        size_t at=12;uint64_t hdrSize=0,hdrType=0;
+        if(!readRarVint(h,n,at,hdrSize)||!hdrSize||hdrSize>1024*1024)return false;
+        if(!readRarVint(h,n,at,hdrType))return false;
+        return hdrType==4; // RAR5 HEAD_CRYPT
+    }
+    if(n>=14&&!std::memcmp(h,"Rar!\x1A\x07\x00",7)){
+        if(h[9]==0x73){
+            uint16_t flags=uint16_t(h[10])|(uint16_t(h[11])<<8);
+            return (flags&0x0080u)!=0; // RAR4 MHD_PASSWORD
+        }
+    }
+    return false;
 }
 bool archiveExtension(const fs::path& p) {
     auto ext=lower(p.extension().wstring());
-    const std::wstring all=L"|.zip|.zipx|.7z|.rar|.gz|.gzip|.tgz|.tar|.bz2|.tbz2|.xz|.txz|.zst|.lz4|.lz5|.liz|.cab|.iso|.wim|.arj|.lzh|.lzma|.001|";
+    const std::wstring all=L"|.zip|.zipx|.7z|.rar|.gz|.gzip|.tgz|.tar|.bz2|.tbz2|.xz|.txz|.zst|.lz4|.lz5|.liz|.cab|.iso|.udf|.wim|.arj|.lzh|.lha|.lzma|.deb|.rpm|.xar|.cpio|.dmg|.001|";
     return all.find(L"|"+ext+L"|")!=std::wstring::npos;
 }
 struct VolumeNumber {std::wstring prefix;unsigned index;};
@@ -348,7 +392,20 @@ static std::wstring pathKey(const fs::path& path){return lower(path.lexically_no
 static std::optional<VolumeNumber> volumeNumber(const fs::path& file){
     auto ext=file.extension().wstring();
     bool numeric=ext.size()==4&&std::all_of(ext.begin()+1,ext.end(),iswdigit);
-    auto token=numeric?file.filename().wstring():file.stem().wstring();auto at=token.size();
+    if(numeric)return VolumeNumber{lower(file.stem().wstring())+L".",unsigned(std::stoul(ext.substr(1)))};
+    // Strip anti-ban non-ASCII/CJK noise inside numeric extensions (e.g. ".删除文字001", ".00删除1", ".0删除01")
+    if(ext.size()>1&&ext[0]==L'.'){
+        std::wstring digits;bool hasNonAscii=false,hasAsciiOther=false;
+        for(size_t i=1;i<ext.size();++i){
+            wchar_t c=ext[i];
+            if(c>=L'0'&&c<=L'9')digits.push_back(c);
+            else if(c>0x7F)hasNonAscii=true;
+            else{hasAsciiOther=true;break;}
+        }
+        if(hasNonAscii&&!hasAsciiOther&&!digits.empty()&&digits.size()<=6)
+            return VolumeNumber{lower(file.stem().wstring())+L".",unsigned(std::stoul(digits))};
+    }
+    auto token=file.stem().wstring();auto at=token.size();
     while(at&&iswdigit(token[at-1]))--at;
     if(at==token.size()||token.size()-at>6)return {};
     return VolumeNumber{lower(token.substr(0,at)),unsigned(std::stoul(token.substr(at)))};
@@ -526,24 +583,47 @@ std::optional<std::vector<fs::path>> VolumeResolver::findRenamed(const fs::path&
     }
     return found;
 }
-static std::optional<Input> zipFromTail(const Input& raw);
+static std::optional<Input> zipFromTail(const Input& raw,uint64_t endLimit=UINT64_MAX);
+struct DecoySplit { fs::path base; std::wstring innerExt; std::wstring decoyExt; };
+static std::optional<DecoySplit> stripDecoyExt(const fs::path& p){
+    auto outer=p.extension().wstring();
+    if(outer.empty()||archiveExtension(p)||isNumberedZipExt(outer)||isOldRarExt(outer))return {};
+    auto stem=p.stem();
+    auto inner=stem.extension().wstring();
+    if(inner.empty())return {};
+    return DecoySplit{p.parent_path()/stem.stem(),inner,outer};
+}
+static fs::path findCaseSibling(const fs::path& expected){
+    if(fs::is_regular_file(expected))return expected;
+    auto want=lower(expected.filename().wstring());
+    std::error_code ec;
+    for(const auto& e:fs::directory_iterator(expected.parent_path(),ec)){
+        if(ec)break;
+        std::error_code fe;
+        if(!e.is_regular_file(fe)||fe)continue;
+        if(lower(e.path().filename().wstring())==want)return e.path();
+    }
+    return {};
+}
 std::vector<fs::path> resolveVolumes(const fs::path& file,const Progress& progress) {return VolumeResolver().resolve(file,progress);}
 std::vector<fs::path> VolumeResolver::resolve(const fs::path& file,const Progress& progress) {
     volumeProgress(progress,L"分析分卷",0);
     auto path=fs::absolute(file);
     auto ext=path.extension().wstring();
-    bool numberedZip=isNumberedZipExt(ext);
-    if(lower(ext)==L".zip"||numberedZip){
-        auto last=path;last.replace_extension(L".zip");
-        if(fs::is_regular_file(last)){
+    auto trySplitZip=[&](const fs::path& baseStem,const std::wstring& logicalExt,const std::wstring& decoyTail)->std::optional<std::vector<fs::path>>{
+        bool numberedZip=isNumberedZipExt(logicalExt);
+        if(lower(logicalExt)!=L".zip"&&!numberedZip)return {};
+        auto lastCandidate=fs::path(baseStem.wstring()+L".zip"+decoyTail);
+        auto last=findCaseSibling(lastCandidate);
+        if(!last.empty()){
             Input end({last});auto disks=splitZipDisks(*end.files.front());
             if(disks){
                 std::vector<fs::path> parts;
                 for(uint32_t disk=1;disk<*disks;++disk){
                     volumeProgress(progress,L"核对 ZIP 分卷",disk-1,*disks);
                     auto suffix=std::to_wstring(disk);if(suffix.size()<2)suffix.insert(0,2-suffix.size(),L'0');
-                    auto part=last;part.replace_extension(L".z"+suffix);
-                    if(!fs::is_regular_file(part))throw std::runtime_error("Missing ZIP volume ("+utf8(part.filename().wstring())+")");
+                    auto part=findCaseSibling(fs::path(baseStem.wstring()+L".z"+suffix+decoyTail));
+                    if(part.empty())throw std::runtime_error("Missing ZIP volume ("+utf8((baseStem.filename().wstring()+L".z"+suffix+decoyTail))+")");
                     parts.push_back(part);
                 }
                 parts.push_back(last);
@@ -551,11 +631,16 @@ std::vector<fs::path> VolumeResolver::resolve(const fs::path& file,const Progres
                 return parts;
             }
         }else if(numberedZip){
-            auto firstPath=path;firstPath.replace_extension(L".z01");
+            auto firstPath=findCaseSibling(fs::path(baseStem.wstring()+L".z01"+decoyTail));
             unsigned char magic[4]{};
-            if(readFileHead(fs::is_regular_file(firstPath)?firstPath:path,magic,4)==4&&!std::memcmp(magic,"PK\x07\x08",4))
-                throw std::runtime_error("Missing ZIP volume ("+utf8(last.filename().wstring())+")");
+            if(readFileHead(!firstPath.empty()?firstPath:path,magic,4)==4&&!std::memcmp(magic,"PK\x07\x08",4))
+                throw std::runtime_error("Missing ZIP volume ("+utf8(lastCandidate.filename().wstring())+")");
         }
+        return {};
+    };
+    if(auto parts=trySplitZip(path.parent_path()/path.stem(),ext,L""))return *parts;
+    if(auto decoy=stripDecoyExt(path)){
+        if(auto parts=trySplitZip(decoy->base,decoy->innerExt,decoy->decoyExt))return *parts;
     }
     {
         unsigned char head[32]{};
@@ -569,7 +654,23 @@ std::vector<fs::path> VolumeResolver::resolve(const fs::path& file,const Progres
     }
     if (ext.size()==4 && isAsciiDigits(ext,1,4)) {
         auto first=path; first.replace_extension(L".001");
-        if (!fs::exists(first)){if(zipFromTail(Input({path})))return {path};if(auto group=findRenamed(path,progress))return *group;throw std::runtime_error("Missing first volume (.001). Add all volumes in order.");}
+        if (!fs::exists(first)){
+            // Check for anti-ban noisy first volume in the same directory (e.g. "soav89.7z.删除文字001")
+            const auto& dirSnap=directory(path.parent_path(),progress);
+            auto fam=volumeNumber(path);
+            if(fam){
+                auto it=dirSnap.numbered.find(fam->prefix);
+                if(it!=dirSnap.numbered.end()){
+                    auto it1=it->second.find(1);
+                    if(it1!=it->second.end()&&it1->second.size()==1){
+                        if(auto group=completeSevenZipGroup(it1->second.front(),path,dirSnap,progress))return *group;
+                    }
+                }
+            }
+            if(zipFromTail(Input({path})))return {path};
+            if(auto group=findRenamed(path,progress))return *group;
+            throw std::runtime_error("Missing first volume (.001). Add all volumes in order.");
+        }
         if(auto group=completeSevenZipGroup(first,path,directory(path.parent_path(),progress),progress))return *group;
         if(zipFromTail(Input({path})))return {path};
         Input firstInput({first});auto firstLayout=sevenZipLayout(firstInput);
@@ -651,10 +752,11 @@ std::vector<fs::path> VolumeResolver::resolve(const fs::path& file,const Progres
     if(auto group=findRenamed(path,progress))return *group;
     return {path};
 }
-static std::optional<Input> zipFromTail(const Input& raw) {
-    if(raw.size<22)return {};
-    const auto length=size_t(std::min<uint64_t>(raw.size,1024*1024));
-    auto start=raw.size-length;
+static std::optional<Input> zipFromTail(const Input& raw,uint64_t endLimit) {
+    uint64_t effectiveSize=std::min(raw.size,endLimit);
+    if(effectiveSize<22)return {};
+    const auto length=size_t(std::min<uint64_t>(effectiveSize,1024*1024));
+    auto start=effectiveSize-length;
     std::vector<unsigned char> owned;
     const unsigned char* tail=nullptr;
     if(contiguousSingleFile(raw)){
@@ -668,7 +770,7 @@ static std::optional<Input> zipFromTail(const Input& raw) {
         auto h=tail+index;
         if(h[0]!='P'||u32(h)!=0x06054b50||u16(h+4)||u16(h+6)||u16(h+8)!=u16(h+10))continue;
         auto end=start+index+22+u16(h+20);
-        if(end>raw.size)continue;
+        if(end>effectiveSize)continue;
         uint64_t directorySize=u32(h+12),directoryOffset=u32(h+16),directoryEnd=start+index,base=0;
         uint64_t entries=u16(h+10);
         bool zip64=index>=20&&u32(h-20)==0x07064b50;
@@ -728,6 +830,92 @@ static std::optional<Input> zipFromTail(const Input& raw) {
     }
     return {};
 }
+static bool validRarHeaderAt(const Input& raw,uint64_t pos){
+    unsigned char h[16]{};
+    if(raw.read(pos,h,sizeof(h))<14)return false;
+    if(!std::memcmp(h,"Rar!\x1A\x07\x01\x00",8))return true;
+    if(!std::memcmp(h,"Rar!\x1A\x07\x00",7)&&h[9]==0x73)return true;
+    return false;
+}
+// O(1) PE SFX overlay detector (e.g. 28 GB 7z/RAR/ZIP self-extracting .exe)
+static std::optional<Input> findPeSfx(const Input& raw){
+    if(raw.files.size()!=1||raw.size<0x80)return {};
+    unsigned char dos[0x40]{};
+    if(raw.read(0,dos,sizeof(dos))!=sizeof(dos)||dos[0]!='M'||dos[1]!='Z')return {};
+    uint32_t peOff=u32(dos+0x3C);
+    if(peOff<0x40||uint64_t(peOff)+24>raw.size)return {};
+    unsigned char pe[24]{};
+    if(raw.read(peOff,pe,sizeof(pe))!=sizeof(pe)||std::memcmp(pe,"PE\0\0",4))return {};
+    auto u16=[](const unsigned char* p){return unsigned(p[0])|(unsigned(p[1])<<8);};
+    unsigned numSections=u16(pe+6),optSize=u16(pe+20);
+    if(!numSections||numSections>128||uint64_t(peOff)+24+optSize+uint64_t(numSections)*40>raw.size)return {};
+    uint64_t overlay=0;
+    for(unsigned s=0;s<numSections;++s){
+        unsigned char sec[40]{};
+        if(raw.read(uint64_t(peOff)+24+optSize+uint64_t(s)*40,sec,sizeof(sec))!=sizeof(sec))return {};
+        uint64_t end=uint64_t(u32(sec+20))+uint64_t(u32(sec+16));
+        if(end>overlay)overlay=end;
+    }
+    if(overlay<0x200||overlay>=raw.size)return {};
+    uint64_t scanStart=(overlay>=512)?(overlay&~uint64_t(511)):overlay;
+    size_t scanLen=size_t(std::min<uint64_t>(raw.size-scanStart,4*1024*1024));
+    std::vector<unsigned char> buf(scanLen);
+    if(raw.read(scanStart,buf.data(),scanLen)!=scanLen)return {};
+    for(size_t i=0;i+32<=scanLen;++i){
+        unsigned char b=buf[i];
+        if(b=='7'&&!std::memcmp(buf.data()+i,"7z\xBC\xAF\x27\x1C",6)){
+            if(sevenZipLayoutFromBytes(buf.data()+i,scanLen-i)){
+                auto cand=raw.slice(scanStart+i);cand.formatHint=L"7z";return cand;
+            }
+        }else if(b=='R'&&!std::memcmp(buf.data()+i,"Rar!\x1A\x07",6)&&validRarHeaderAt(raw,scanStart+i)){
+            auto cand=raw.slice(scanStart+i);cand.formatHint=L"rar";return cand;
+        }
+    }
+    if(auto zip=zipFromTail(raw))return zip;
+    return {};
+}
+// O(N_boxes) ISO-BMFF (MP4/MOV) structural boundary scanner for embedded archives before trailing mdat/moov
+static std::optional<Input> findIsoBmffEmbedded(const Input& raw){
+    if(raw.files.size()!=1||raw.size<32)return {};
+    unsigned char head[12]{};
+    if(raw.read(0,head,sizeof(head))!=sizeof(head)||std::memcmp(head+4,"ftyp",4))return {};
+    auto be32=[](const unsigned char* p){return (uint32_t(p[0])<<24)|(uint32_t(p[1])<<16)|(uint32_t(p[2])<<8)|uint32_t(p[3]);};
+    auto be64=[&](const unsigned char* p){return (uint64_t(be32(p))<<32)|uint64_t(be32(p+4));};
+    uint64_t pos=0;
+    for(unsigned box=0;box<256&&pos+8<=raw.size;++box){
+        unsigned char bh[16]{};
+        size_t got=raw.read(pos,bh,sizeof(bh));
+        if(got<8)break;
+        uint64_t boxSize=be32(bh);
+        uint64_t hdrLen=8;
+        if(boxSize==1){
+            if(got<16)break;
+            boxSize=be64(bh+8);hdrLen=16;
+        }else if(boxSize==0){
+            boxSize=raw.size-pos;
+        }
+        if(boxSize<hdrLen||boxSize>raw.size-pos)break;
+        uint64_t boxEnd=pos+boxSize;
+        if(boxEnd<raw.size&&boxEnd>22){
+            if(auto zip=zipFromTail(raw,boxEnd))return zip;
+        }
+        for(uint64_t probePos:{pos+hdrLen,boxEnd}){
+            if(probePos+32<=raw.size){
+                unsigned char sig[32]{};
+                if(raw.read(probePos,sig,sizeof(sig))==sizeof(sig)){
+                    if(sevenZipLayoutFromBytes(sig,sizeof(sig))){
+                        auto cand=raw.slice(probePos);cand.formatHint=L"7z";return cand;
+                    }
+                    if(!std::memcmp(sig,"Rar!\x1A\x07",6)&&validRarHeaderAt(raw,probePos)){
+                        auto cand=raw.slice(probePos);cand.formatHint=L"rar";return cand;
+                    }
+                }
+            }
+        }
+        pos=boxEnd;
+    }
+    return {};
+}
 static bool hasApateSignature(const Input& raw){
     if(raw.files.size()!=1||raw.size<12)return false;
     unsigned char footer[4];raw.read(raw.size-4,footer,4);
@@ -749,6 +937,8 @@ std::vector<Input> identifyInputs(const Input& raw,const Progress& progress,bool
             if(!signature(restored).empty()) inputs.push_back(std::move(restored));
         }
     }
+    if(auto sfx=findPeSfx(raw))inputs.push_back(std::move(*sfx));
+    if(auto mp4=findIsoBmffEmbedded(raw))inputs.push_back(std::move(*mp4));
     inputs.push_back(raw);
     if(auto continuation=recoverSevenZipContinuation(raw))inputs.push_back(std::move(*continuation));
     std::vector<Input> located;
@@ -764,15 +954,9 @@ std::vector<Input> identifyInputs(const Input& raw,const Progress& progress,bool
 }
 bool hasArchiveCandidate(const Input& raw,const Progress& progress,bool deep) {
     if(raw.nativeVolumes||!signature(raw).empty())return true;
-    if(raw.size>=0x8006){
-        unsigned char iso[5];
-        if(raw.read(0x8001,iso,5)==5&&!std::memcmp(iso,"CD001",5))return true;
-    }
-    if(raw.size>=8){
-        unsigned char h[8];
-        if(raw.read(0,h,8)==8&&(!std::memcmp(h,"!<arch>\n",8)||!std::memcmp(h,"xar!",4)||(h[0]==0x60&&h[1]==0xea)||(h[0]==0xed&&h[1]==0xab&&h[2]==0xee&&h[3]==0xdb)))return true;
-    }
     if(hasApateSignature(raw))return true;
+    if(findPeSfx(raw).has_value())return true;
+    if(findIsoBmffEmbedded(raw).has_value())return true;
     if(zipFromTail(raw).has_value())return true;
     if(recoverReversedSevenZip(raw).has_value())return true;
     if(recoverSevenZipContinuation(raw).has_value())return true;
@@ -786,8 +970,8 @@ bool findEmbedded(const Input& raw,const Progress& progress,const std::function<
         for(size_t i=(start==0?1:0);i<limit;++i){
             unsigned char b=data[i];
             if(b!='7'&&b!='R'&&b!='P')continue;
-            bool hit=(b=='7' && i+6<=n && !std::memcmp(data+i,"7z\xBC\xAF\x27\x1C",6))
-                ||(b=='R' && i+7<=n && !std::memcmp(data+i,"Rar!\x1A\x07",6))
+            bool hit=(b=='7' && i+32<=n && sevenZipLayoutFromBytes(data+i,n-i).has_value())
+                ||(b=='R' && i+8<=n && !std::memcmp(data+i,"Rar!\x1A\x07",6) && (data[i+6]==0||data[i+6]==1))
                 ||(b=='P' && i+4<=n && !std::memcmp(data+i,"PK\x03\x04",4));
             if(hit && accept(raw.slice(start+i))) return true;
         }

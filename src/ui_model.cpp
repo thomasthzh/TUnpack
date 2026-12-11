@@ -42,16 +42,45 @@ void Queue::index(const Task& task,int delta){
     if(task.state==State::Running&&delta<0)clearRunningTask(task.id);
     for(const auto& file:task.files){auto key=pathKey(file);if(delta>0)++readers_[key];else {auto it=readers_.find(key);if(it!=readers_.end()&&!--it->second)readers_.erase(it);}if(task.state==State::Running&&delta>0)addRunningSource(task.id,key);}
 }
+void Queue::rebuildIdIndex(){
+    indexById_.clear();
+    indexById_.reserve(tasks_.size());
+    for(size_t i=0;i<tasks_.size();++i)indexById_[tasks_[i].id]=i;
+}
 uint64_t Queue::add(Task task){
     if(task.files.empty())return 0;
     for(auto& file:task.files)file=fs::absolute(file).lexically_normal();
     std::scoped_lock lock(mutex_);
     for(const auto& file:task.files)if(runningSources_.contains(pathKey(file)))return 0;
     if(active_.contains(taskKeys(task).front()))return 0;
-    task.id=nextId_++;index(task,1);tasks_.push_back(std::move(task));++revision_;return tasks_.back().id;
+    task.id=nextId_++;index(task,1);indexById_[task.id]=tasks_.size();tasks_.push_back(std::move(task));++revision_;return tasks_.back().id;
 }
 std::vector<Task> Queue::snapshot() const {std::scoped_lock lock(mutex_);return tasks_;}
-std::optional<Task> Queue::get(uint64_t id) const {std::scoped_lock lock(mutex_);for(const auto& task:tasks_)if(task.id==id)return task;return {};}
+std::optional<Task> Queue::get(uint64_t id) const {
+    std::scoped_lock lock(mutex_);
+    auto it=indexById_.find(id);
+    if(it!=indexById_.end()&&it->second<tasks_.size()&&tasks_[it->second].id==id)return tasks_[it->second];
+    return {};
+}
+std::vector<Task> Queue::getTasks(const std::vector<uint64_t>& ids,Counts& outCounts) const {
+    std::scoped_lock lock(mutex_);
+    outCounts={};
+    for(const auto& t:tasks_){
+        switch(t.state){
+        case State::Waiting:++(t.paused?outCounts.paused:outCounts.waiting);break;
+        case State::Running:++outCounts.running;break;
+        case State::Done:++outCounts.done;break;
+        case State::Attention:++outCounts.attention;break;
+        case State::Cancelled:++outCounts.cancelled;break;
+        }
+    }
+    std::vector<Task> out;out.reserve(ids.size());
+    for(auto id:ids){
+        auto it=indexById_.find(id);
+        if(it!=indexById_.end()&&it->second<tasks_.size()&&tasks_[it->second].id==id)out.push_back(tasks_[it->second]);
+    }
+    return out;
+}
 std::optional<Task> Queue::takeNext(bool allowConcurrent){
     std::scoped_lock lock(mutex_);
     if(!allowConcurrent&&!runningByTask_.empty())return {};
@@ -76,6 +105,7 @@ unsigned Queue::resolve(uint64_t id,const std::vector<fs::path>& files){
     auto before=tasks_.size();std::vector<uint64_t> mergedIds;
     std::erase_if(tasks_,[&](const auto& t){bool merged=t.id!=id&&t.state==State::Waiting&&!t.paused&&workPrefix(t)==work&&
         (t.manualVolumes?sameFiles(t.files,files):contains(files,t.files));if(merged){index(t,-1);mergedIds.push_back(t.id);mergedIds.insert(mergedIds.end(),t.mergedFrom.begin(),t.mergedFrom.end());}return merged;});
+    rebuildIdIndex();
     selected=std::find_if(tasks_.begin(),tasks_.end(),[&](const auto& t){return t.id==id;});selected->mergedFrom.insert(selected->mergedFrom.end(),mergedIds.begin(),mergedIds.end());
     
     return unsigned(before-tasks_.size());
@@ -87,20 +117,36 @@ bool Queue::retainSources(uint64_t id,const std::vector<fs::path>& files){
     return retain;
 }
 void Queue::progress(uint64_t id,const std::wstring& phase,uint64_t done,uint64_t total,ProgressUnit unit){
-    std::scoped_lock lock(mutex_);for(auto& task:tasks_)if(task.id==id&&task.state==State::Running){task.phase=phase;task.progressDone=done;task.progressTotal=total;task.progressUnit=unit;task.percent=total?std::min(99,int(std::min(1.0L,static_cast<long double>(done)/total)*100)):-1;return;}
+    std::scoped_lock lock(mutex_);
+    auto it=indexById_.find(id);
+    if(it!=indexById_.end()&&it->second<tasks_.size()){
+        auto& task=tasks_[it->second];
+        if(task.id==id&&task.state==State::Running){
+            task.phase=phase;task.progressDone=done;task.progressTotal=total;task.progressUnit=unit;
+            task.percent=total?std::min(99,int(std::min(1.0L,static_cast<long double>(done)/total)*100)):-1;
+        }
+    }
 }
 void Queue::finish(uint64_t id,Result result,bool cancelled){
-    std::scoped_lock lock(mutex_);for(auto& task:tasks_)if(task.id==id){
+    std::scoped_lock lock(mutex_);
+    auto it=indexById_.find(id);
+    if(it!=indexById_.end()&&it->second<tasks_.size()&&tasks_[it->second].id==id){
+        auto& task=tasks_[it->second];
         bool wasRunning=task.state==State::Running;index(task,-1);if(wasRunning)clearRunningTask(id);task.state=result.ok?State::Done:cancelled?State::Cancelled:State::Attention;
         if(result.output.empty())result.output=task.result.output;
         task.percent=result.ok?100:-1;task.result=std::move(result);task.phase=taskStatus(task);++revision_;return;
     }
 }
 void Queue::outputReady(uint64_t id,const fs::path& path){
-    if(path.empty())return;std::scoped_lock lock(mutex_);for(auto& task:tasks_)if(task.id==id&&task.state==State::Running){if(task.result.output!=path){task.result.output=path;++revision_;}return;}
+    if(path.empty())return;std::scoped_lock lock(mutex_);
+    auto it=indexById_.find(id);
+    if(it!=indexById_.end()&&it->second<tasks_.size()){
+        auto& task=tasks_[it->second];
+        if(task.id==id&&task.state==State::Running){if(task.result.output!=path){task.result.output=path;++revision_;}}
+    }
 }
 unsigned Queue::remove(const std::vector<uint64_t>& ids){
- std::set<uint64_t> selected(ids.begin(),ids.end());std::scoped_lock lock(mutex_);auto removed=unsigned(std::erase_if(tasks_,[&](const auto& t){bool remove=selected.contains(t.id)&&t.state!=State::Running;if(remove)index(t,-1);return remove;}));if(removed)++revision_;return removed;
+ std::set<uint64_t> selected(ids.begin(),ids.end());std::scoped_lock lock(mutex_);auto removed=unsigned(std::erase_if(tasks_,[&](const auto& t){bool remove=selected.contains(t.id)&&t.state!=State::Running;if(remove)index(t,-1);return remove;}));if(removed){rebuildIdIndex();++revision_;}return removed;
 }
 unsigned Queue::reorder(const std::vector<uint64_t>& ids,QueueMove direction){
     if(ids.empty())return 0;std::set<uint64_t> selected(ids.begin(),ids.end());std::scoped_lock lock(mutex_);unsigned changed=0;std::vector<size_t> slots;
@@ -118,7 +164,7 @@ unsigned Queue::reorder(const std::vector<uint64_t>& ids,QueueMove direction){
         if(moved){std::vector<Task> arranged;arranged.reserve(slots.size());for(auto index:order)arranged.push_back(std::move(tasks_[slots[index]]));for(size_t i=0;i<slots.size();++i)tasks_[slots[i]]=std::move(arranged[i]);changed+=moved;}
         slots.clear();
     };
-    for(size_t i=0;i<tasks_.size();++i){if(tasks_[i].state==State::Running)arrange();else if(tasks_[i].state==State::Waiting)slots.push_back(i);}arrange();if(changed)++revision_;return changed;
+    for(size_t i=0;i<tasks_.size();++i){if(tasks_[i].state==State::Running)arrange();else if(tasks_[i].state==State::Waiting)slots.push_back(i);}arrange();if(changed){rebuildIdIndex();++revision_;}return changed;
 }
 unsigned Queue::retry(const std::vector<uint64_t>& ids){
  std::set<uint64_t> selected(ids.begin(),ids.end());std::scoped_lock lock(mutex_);unsigned changed=0;
@@ -169,6 +215,7 @@ void Queue::restore(std::vector<Task> tasks){
         task.started={};task.progressDone=task.progressTotal=0;task.progressUnit=ProgressUnit::None;if(!task.manualVolumes)task.refreshVolumes=true;task.percent=task.state==State::Done?100:-1;
     }
     tasks_=std::move(tasks);active_.clear();readers_.clear();nextId_=next;
+    rebuildIdIndex();
     for(auto& task:tasks_){task.phase=task.state==State::Waiting?L"等待开始":taskStatus(task);index(task,1);}++revision_;
 }
 Counts Queue::counts() const {Counts c;std::scoped_lock lock(mutex_);for(const auto& t:tasks_)switch(t.state){case State::Waiting:if(t.paused)++c.paused;else ++c.waiting;break;case State::Running:++c.running;break;case State::Done:++c.done;break;case State::Attention:++c.attention;break;case State::Cancelled:++c.cancelled;break;}return c;}

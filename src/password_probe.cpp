@@ -49,6 +49,37 @@ void sha1Transform(uint32_t h[5],const unsigned char block[64]){
     h[0]+=a;h[1]+=b;h[2]+=c;h[3]+=d;h[4]+=e;
 }
 
+// Fast specialized SHA-1 transform for 84-byte PBKDF2 inner/outer block:
+// 20-byte digest in w[0..4], 0x80000000 in w[5], zeros in w[6..14], bit length 672 in w[15].
+inline void sha1Transform20(uint32_t h[5],const uint32_t digest[5]){
+    uint32_t w[80];
+    w[0]=digest[0];w[1]=digest[1];w[2]=digest[2];w[3]=digest[3];w[4]=digest[4];
+    w[5]=0x80000000u;
+    w[6]=w[7]=w[8]=w[9]=w[10]=w[11]=w[12]=w[13]=w[14]=0;
+    w[15]=672u;
+    for(unsigned i=16;i<80;++i){
+        w[i]=rol32(w[i-3]^w[i-8]^w[i-14]^w[i-16],1);
+    }
+    uint32_t a=h[0],b=h[1],c=h[2],d=h[3],e=h[4];
+    for(unsigned i=0;i<20;++i){
+        uint32_t t=rol32(a,5)+((b&c)|((~b)&d))+e+0x5a827999u+w[i];
+        e=d;d=c;c=rol32(b,30);b=a;a=t;
+    }
+    for(unsigned i=20;i<40;++i){
+        uint32_t t=rol32(a,5)+(b^c^d)+e+0x6ed9eba1u+w[i];
+        e=d;d=c;c=rol32(b,30);b=a;a=t;
+    }
+    for(unsigned i=40;i<60;++i){
+        uint32_t t=rol32(a,5)+((b&c)|(b&d)|(c&d))+e+0x8f1bbcdcu+w[i];
+        e=d;d=c;c=rol32(b,30);b=a;a=t;
+    }
+    for(unsigned i=60;i<80;++i){
+        uint32_t t=rol32(a,5)+(b^c^d)+e+0xca62c1d6u+w[i];
+        e=d;d=c;c=rol32(b,30);b=a;a=t;
+    }
+    h[0]+=a;h[1]+=b;h[2]+=c;h[3]+=d;h[4]+=e;
+}
+
 void sha1Init(uint32_t h[5]){
     h[0]=0x67452301u;h[1]=0xefcdab89u;h[2]=0x98badcfeu;h[3]=0x10325476u;h[4]=0xc3d2e1f0u;
 }
@@ -104,40 +135,22 @@ void pbkdf2Sha1Block(const std::string& password,const unsigned char* salt,size_
     for(unsigned b=0;b<8;++b)msg[63-b]=static_cast<unsigned char>(innerBits>>(b*8));
     sha1Transform(h,msg);
 
-    unsigned char block[64]{};
-    block[20]=0x80;
-    // Outer hash always hashes 64 + 20 = 84 bytes = 672 bits = 0x02a0.
-    block[62]=0x02;block[63]=0xa0;
-    for(unsigned k=0;k<5;++k){
-        block[k*4]=static_cast<unsigned char>(h[k]>>24);
-        block[k*4+1]=static_cast<unsigned char>(h[k]>>16);
-        block[k*4+2]=static_cast<unsigned char>(h[k]>>8);
-        block[k*4+3]=static_cast<unsigned char>(h[k]);
-    }
+    uint32_t tmp[5];
+    std::memcpy(tmp,h,sizeof(tmp));
     std::memcpy(h,outerInit,sizeof(h));
-    sha1Transform(h,block);
+    sha1Transform20(h,tmp);
 
     uint32_t acc[5];
     std::memcpy(acc,h,sizeof(acc));
 
-    // Remaining iterations: inner and outer both hash exactly 84 bytes (64-byte pad + 20-byte digest).
+    // Remaining iterations: inner and outer both hash 64-byte pad + 20-byte digest directly in uint32_t[5].
     for(uint32_t iter=1;iter<iterations;++iter){
-        for(unsigned k=0;k<5;++k){
-            block[k*4]=static_cast<unsigned char>(h[k]>>24);
-            block[k*4+1]=static_cast<unsigned char>(h[k]>>16);
-            block[k*4+2]=static_cast<unsigned char>(h[k]>>8);
-            block[k*4+3]=static_cast<unsigned char>(h[k]);
-        }
+        std::memcpy(tmp,h,sizeof(tmp));
         std::memcpy(h,innerInit,sizeof(h));
-        sha1Transform(h,block);
-        for(unsigned k=0;k<5;++k){
-            block[k*4]=static_cast<unsigned char>(h[k]>>24);
-            block[k*4+1]=static_cast<unsigned char>(h[k]>>16);
-            block[k*4+2]=static_cast<unsigned char>(h[k]>>8);
-            block[k*4+3]=static_cast<unsigned char>(h[k]);
-        }
+        sha1Transform20(h,tmp);
+        std::memcpy(tmp,h,sizeof(tmp));
         std::memcpy(h,outerInit,sizeof(h));
-        sha1Transform(h,block);
+        sha1Transform20(h,tmp);
         for(unsigned k=0;k<5;++k)acc[k]^=h[k];
     }
 

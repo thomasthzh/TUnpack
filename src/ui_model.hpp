@@ -47,6 +47,7 @@ struct Counts {
 class Queue {
     mutable std::mutex mutex_;
     std::vector<Task> tasks_;
+    std::unordered_map<uint64_t,size_t> indexById_;
     std::map<std::wstring,unsigned> active_;
     std::map<std::wstring,unsigned> readers_;
     std::map<std::wstring,unsigned> runningSources_;
@@ -54,12 +55,14 @@ class Queue {
     uint64_t nextId_=1;
     uint64_t revision_=0;
     void index(const Task& task,int delta);
+    void rebuildIdIndex();
     void addRunningSource(uint64_t id,const std::wstring& key);
     void clearRunningTask(uint64_t id);
 public:
     uint64_t add(Task task);
     std::vector<Task> snapshot() const;
     std::optional<Task> get(uint64_t id) const;
+    std::vector<Task> getTasks(const std::vector<uint64_t>& ids,Counts& outCounts) const;
     std::optional<Task> takeNext(bool allowConcurrent=false);
     unsigned resolve(uint64_t id,const std::vector<fs::path>& files);
     bool retainSources(uint64_t id,const std::vector<fs::path>& files);

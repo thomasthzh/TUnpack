@@ -105,6 +105,7 @@ std::vector<Input> identifyInputs(const Input& raw, const Progress& progress, bo
 bool hasArchiveCandidate(const Input& raw, const Progress& progress, bool deep);
 bool findEmbedded(const Input& raw,const Progress& progress,const std::function<bool(const Input&)>& accept);
 std::wstring signature(const Input& input);
+bool isEncryptedRarHeader(const Input& input);
 uint32_t crc32(const void* data,size_t size);
 struct SevenZipLayout { uint64_t end,headerOffset,headerSize;uint32_t headerCrc; };
 std::optional<SevenZipLayout> sevenZipLayout(const Input& input);

@@ -208,7 +208,8 @@ static std::unique_ptr<Opened> selectArchive(Bit7zLibrary& lib,const Input& raw,
     auto tryInputs=[&](const std::vector<Input>& inputs)->std::unique_ptr<Opened> {
         for(const auto& input:inputs) {
             auto kind=signature(input);
-            if(!input.recoveryPrefix&&!input.headerPatched&&(sevenZipLayout(input).has_value()||input.formatHint==L"zip")){result.type=kind;result.offset=input.offset;result.apate=input.apate;}
+            bool rarEncHeader=(kind==L"rar"&&isEncryptedRarHeader(input));
+            if(!input.recoveryPrefix&&!input.headerPatched&&(rarEncHeader||sevenZipLayout(input).has_value()||input.formatHint==L"zip")){result.type=kind.empty()?input.formatHint:kind;result.offset=input.offset;result.apate=input.apate;}
             if(auto missing=missingSevenZipBytes(input)) {
                 result.type=L"7z";result.offset=input.offset;result.apate=input.apate;
                 result.status=L"missing_volume";
@@ -222,6 +223,7 @@ static std::unique_ptr<Opened> selectArchive(Bit7zLibrary& lib,const Input& raw,
                 const unsigned char aes[]{6,0xf1,7,1};
                 encryptedHeader|=!header.empty()&&header[0]==0x17&&crc32(header.data(),header.size())==layout->headerCrc&&std::search(header.begin(),header.end(),std::begin(aes),std::end(aes))!=header.end();
             }
+            if(rarEncHeader)encryptedHeader=true;
             if(encryptedHeader){result.encrypted=true;result.status=L"password_required";}
             bool stopInput=false,priorityAllowed=false;
             auto tryCandidates=[&](const std::vector<PasswordCandidate>& filtered,bool forceBodyVerify)->std::unique_ptr<Opened>{
@@ -275,9 +277,11 @@ static std::unique_ptr<Opened> selectArchive(Bit7zLibrary& lib,const Input& raw,
                         if(counted&&openedMetadata&&(e.code()==BitFailureSource::CRCError||e.code()==BitFailureSource::DataError)){result.status=L"password_required";continue;}
                         if(forceBodyVerify&&openedMetadata){result.status=L"verification_failed";throw;}
                         if(progress && !progress(L"识别文件",0,0,ProgressUnit::None)) throw Cancelled();
-                        // Some encrypted headers report a generic header error before a key is accepted.
-                        if(encryptedHeader && p+1<filtered.size() &&
-                           (e.code()==BitFailureSource::HeadersError || e.code()==BitFailureSource::DataError)) {++result.attempts;continue;}
+                        // Encrypted headers (7z/RAR4/RAR5) may throw generic HeadersError/DataError/Fail (e.g. bit7z 14) on wrong password.
+                        if(encryptedHeader && !openedMetadata && p+1<filtered.size()) {
+                            if(!counted&&!candidate.value.empty())++result.attempts;
+                            continue;
+                        }
                         stopInput=true;break;
                     }
                 }
@@ -298,7 +302,7 @@ static std::unique_ptr<Opened> selectArchive(Bit7zLibrary& lib,const Input& raw,
 
                 std::vector<PasswordCandidate> tail(all.begin()+ptrdiff_t(serialCount),all.end());
                 unsigned hw=std::max(1u,std::thread::hardware_concurrency());
-                unsigned workers=std::min<unsigned>({8u,hw,unsigned(tail.size())});
+                unsigned workers=std::min<unsigned>({16u,hw,unsigned(tail.size())});
                 if(workers<=1){
                     if(auto opened=tryCandidates(tail,false))return opened;
                     continue;
@@ -565,8 +569,8 @@ static bool extractParallelZip(Bit7zLibrary& lib,const Opened& opened,const fs::
     unsigned maxWorkers=requestedThreads==1?1u:(requestedThreads>1?std::min(requestedThreads,16u):std::min(8u,hw));
     if(maxWorkers<2)return false;
     uint32_t count=selectedIndices?uint32_t(selectedIndices->size()):reader.itemsCount();
-    if(count<16)return false;
-    struct Entry{uint32_t index;uint64_t size;};
+    if(count<2)return false;
+    struct Entry{uint32_t index;uint64_t size;uint64_t weight;};
     std::vector<Entry> files;
     files.reserve(count);
     std::vector<fs::path> dirs;
@@ -578,12 +582,14 @@ static bool extractParallelZip(Bit7zLibrary& lib,const Opened& opened,const fs::
             if(!p.empty())dirs.push_back(output/fs::path(p));
         }else{
             uint64_t sz=propertyUInt(reader.itemProperty(i,BitProperty::Size));
+            uint64_t pack=propertyUInt(reader.itemProperty(i,BitProperty::PackSize));
             totalBytes+=sz;
-            files.push_back({i,sz});
+            files.push_back({i,sz,std::max(sz,pack)});
         }
     }
-    if(files.size()<16||totalBytes<512ull*1024)return false;
-    unsigned workers=std::min<unsigned>(maxWorkers,unsigned(files.size()/4));
+    bool enoughWork=(files.size()>=16&&totalBytes>=512ull*1024)||(files.size()>=2&&totalBytes>=4ull*1024*1024);
+    if(!enoughWork)return false;
+    unsigned workers=std::min<unsigned>(maxWorkers,unsigned(files.size()>=16?files.size()/4:files.size()));
     if(workers<2)return false;
 
     // Pre-create all directories on the calling thread to avoid concurrent CreateDirectory races.
@@ -599,14 +605,14 @@ static bool extractParallelZip(Bit7zLibrary& lib,const Opened& opened,const fs::
         if(!p.empty())ensureDir((output/fs::path(p)).parent_path());
     }
 
-    // Greedy LPT load balancing by uncompressed size, then sort each bucket ascending for sequential I/O.
-    std::sort(files.begin(),files.end(),[](const Entry& a,const Entry& b){return a.size>b.size;});
+    // Greedy LPT load balancing by max(Size, PackSize), then sort each bucket ascending for sequential I/O.
+    std::sort(files.begin(),files.end(),[](const Entry& a,const Entry& b){return a.weight>b.weight;});
     std::vector<std::vector<uint32_t>> buckets(workers);
     std::vector<uint64_t> loads(workers,0);
     for(const auto& entry:files){
         size_t best=size_t(std::min_element(loads.begin(),loads.end())-loads.begin());
         buckets[best].push_back(entry.index);
-        loads[best]+=entry.size+4096;
+        loads[best]+=entry.weight+4096;
     }
     for(auto& b:buckets)std::sort(b.begin(),b.end());
 
@@ -665,7 +671,7 @@ Result Engine::scan(const fs::path& directory,const Options& options,const Progr
         auto visit=[&](const fs::directory_entry& entry){
             std::error_code error;auto status=entry.symlink_status(error);if(error){skipProblem(entry.path());return;}if(fs::is_symlink(status)||!fs::is_regular_file(status))return;
             if(progress&&!progress(L"扫描目录",summary.scannedFiles,0,ProgressUnit::Files))throw Cancelled();
-            ++summary.scannedFiles;auto size=entry.file_size(error);if(error){skipProblem(entry.path());return;}summary.bytes+=size;
+            ++summary.scannedFiles;auto size=fs::file_size(entry.path(),error);if(error){skipProblem(entry.path());return;}summary.bytes+=size;
             std::vector<fs::path> files{entry.path()};
             bool resolved=false;
             try{files=volumes.resolve(entry.path(),progress);resolved=true;}catch(const Cancelled&){throw;}catch(const std::exception&){}
