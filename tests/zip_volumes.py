@@ -112,6 +112,27 @@ def main():
         # A same-stem RAR must not capture valid ZIP .zNN volumes.
         copy_fixture(ROOT / 'tests/fixtures/single_file/clouds.jpg.rar4.rar', paths[0].with_suffix('.rar'))
         assert run('inspect', [paths[1]])['type'] == 'zip'
+        # No disk shares a directory with another. The SDK must still see each
+        # real path in disk order, including when opened via a middle disk.
+        siblings = RUN / ('siblings64' if zip64 else 'siblings32')
+        scattered = []
+        for i, source in enumerate(paths):
+            target = siblings / str(i) / source.name
+            target.parent.mkdir(parents=True)
+            copy_fixture(source, target)
+            scattered.append(target)
+        for entry in scattered:
+            result = run('inspect', [entry], extra=['--verify'])
+            assert result['status'] == 'verified' and result['sources'] == list(map(str, scattered)), result
+        assert run('scan', [siblings])['archives'] == 1
+        result = run('extract', [scattered[1]])
+        for name, data in PAYLOAD.items():
+            assert (Path(result['output']) / name).read_bytes() == data
+        fake = siblings / '0' / 'ordinary.z01'
+        copy_fixture(paths[0], fake)
+        (siblings / '1' / 'ordinary.zip').write_bytes(stream.getvalue())
+        result = run('inspect', [fake], expected=False)
+        assert result['status'] == 'missing_volume' and 'ordinary.zip' in result['note'], result
     missing_tail = RUN / 'missing-tail'
     missing_tail.mkdir()
     for source in paths[:-1]:

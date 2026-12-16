@@ -13,7 +13,7 @@ enum Id {Add=101,AddFolder,Volumes,Tools,Create,Remove,Up,Down,Start,Cancel,Choo
  SavePasswords,ImportPasswords,NewPassword,Directory,BatchPassword,Nested,Recycle,Deep,List,Status,Retry,Extract,Inspect,Restore,Container,
  DirectoryLabel,BatchLabel,DropZone,TaskDetails,PasswordLabel,PasswordSearch,PasswordList,ShowPasswords,PasswordFeedback,
  VolumeList,VolumeAdd,VolumeRemove,VolumeUp,VolumeDown,AcceptVolumes,CancelVolumes,VolumeFeedback,ClearDone,QueueSearch,QueueFilter,SearchClear,PasteFiles,VolumePaste,VolumeSort,NextStep,ProgressBar,UsePassword,QueuePhase,
- ConfigureTask,HoldTask,TaskCustom,TaskDirectoryLabel,TaskDirectory,TaskChoose,TaskSourceDirectory,TaskNested,TaskRecycle,TaskDeep,TaskFeedback,TaskBack,TaskSave,TaskApply,PauseBatch,RetryVisible,First,Last,LocateSource,LocateProblem,RetryInner};
+ ConfigureTask,HoldTask,TaskCustom,TaskDirectoryLabel,TaskDirectory,TaskChoose,TaskSourceDirectory,TaskNested,TaskRecycle,TaskDeep,TaskFeedback,TaskBack,TaskSave,TaskApply,PauseBatch,RetryVisible,First,Last,LocateSource,LocateProblem,RetryInner,SmartCrack};
 enum class TaskFilter {All,Waiting,Running,Attention,Done,Cancelled,Paused,NeedsPassword,VolumeProblem,SourceProblem,VerificationProblem};
 inline constexpr std::array<const wchar_t*,11> TaskFilterNames{L"全部任务",L"待开始",L"处理中",L"需处理",L"已完成",L"已取消",L"已暂缓",L"需要密码",L"分卷问题",L"来源问题",L"校验未过"};
 static_assert(TaskFilterNames.size()==size_t(TaskFilter::VerificationProblem)+1);
@@ -32,6 +32,7 @@ struct Task {
     fs::path target;
     bool allowContainer=false,manualVolumes=false,refreshVolumes=false;
     bool paused=false;
+    bool smartBruteforce=false;
     std::optional<TaskSettings> settings;
     std::wstring phase=L"等待开始";
     int percent=-1;
@@ -72,6 +73,7 @@ public:
     unsigned remove(const std::vector<uint64_t>& ids);
     unsigned reorder(const std::vector<uint64_t>& ids,QueueMove direction);
     unsigned retry(const std::vector<uint64_t>& ids);
+    unsigned retryWithBruteforce(const std::vector<uint64_t>& ids);
     unsigned setAction(const std::vector<uint64_t>& ids,Action action,bool container=false);
     bool setVolumes(uint64_t id,const std::vector<fs::path>& files);
     bool replaceSource(uint64_t id,const fs::path& previous,const fs::path& replacement);

@@ -50,6 +50,7 @@ int wmain(int argc,wchar_t** argv) {
             else if(arg==L"--no-nested") options.recursive=false;
             else if(arg==L"--shallow") options.deep=false;
             else if(arg==L"--smart") options.smartFolder=true;
+            else if(arg==L"--bruteforce") options.smartBruteforce=true;
             else if(arg==L"--include" && i+1<argc) options.includePatterns.push_back(argv[++i]);
             else if(arg==L"--exclude" && i+1<argc) options.excludePatterns.push_back(argv[++i]);
             else if(arg==L"--progress") showProgress=true;

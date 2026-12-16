@@ -295,19 +295,23 @@ static std::optional<Input> recoverReversedSevenZip(const Input& raw) {
     }
     return {};
 }
-std::optional<SevenZipLayout> sevenZipLayout(const Input& input) {
-    unsigned char h[32]{};
-    if(input.read(0,h,sizeof(h))!=sizeof(h)||std::memcmp(h,"7z\xBC\xAF\x27\x1C",6))return {};
+static std::optional<SevenZipLayout> sevenZipLayoutFromBytes(const unsigned char* h,size_t n){
+    if(n<32||std::memcmp(h,"7z\xBC\xAF\x27\x1C",6))return {};
     if((crcUpdate(0xffffffffu,h+12,20)^0xffffffffu)!=u32(h+8))return {};
     auto u64=[](const unsigned char* p){uint64_t n=0;for(unsigned i=0;i<8;++i)n|=uint64_t(p[i])<<(i*8);return n;};
     auto offset=u64(h+12),size=u64(h+20);
     if(offset>UINT64_MAX-32||size>UINT64_MAX-32-offset)return {};
     return SevenZipLayout{32+offset+size,32+offset,size,u32(h+28)};
 }
-static bool validNextHeader(const Input& input,const SevenZipLayout& layout) {
+std::optional<SevenZipLayout> sevenZipLayout(const Input& input) {
+    unsigned char h[32]{};
+    return sevenZipLayoutFromBytes(h,input.read(0,h,sizeof(h)));
+}
+static bool validNextHeader(const Input& input,const SevenZipLayout& layout,const Progress& progress={}) {
     if(layout.end>input.size||!layout.headerSize)return false;
     unsigned char buffer[65536];uint32_t crc=0xffffffffu;
     for(uint64_t done=0;done<layout.headerSize;){
+        if(progress&&!progress(L"校验分卷头",done,layout.headerSize,ProgressUnit::Bytes))throw Cancelled();
         auto n=input.read(layout.headerOffset+done,buffer,size_t(std::min<uint64_t>(sizeof(buffer),layout.headerSize-done)));
         if(!n)return false;
         crc=crcUpdate(crc,buffer,n);done+=n;
@@ -389,10 +393,10 @@ bool archiveExtension(const fs::path& p) {
 }
 struct VolumeNumber {std::wstring prefix;unsigned index;};
 static std::wstring pathKey(const fs::path& path){return lower(path.lexically_normal().wstring());}
-static std::optional<VolumeNumber> volumeNumber(const fs::path& file){
+static std::optional<unsigned> numberedExtension(const fs::path& file){
     auto ext=file.extension().wstring();
-    bool numeric=ext.size()==4&&std::all_of(ext.begin()+1,ext.end(),iswdigit);
-    if(numeric)return VolumeNumber{lower(file.stem().wstring())+L".",unsigned(std::stoul(ext.substr(1)))};
+    bool numeric=ext.size()==4&&std::all_of(ext.begin()+1,ext.end(),[](wchar_t c){return c>=L'0'&&c<=L'9';});
+    if(numeric)return unsigned(std::stoul(ext.substr(1)));
     // Strip anti-ban non-ASCII/CJK noise inside numeric extensions (e.g. ".删除文字001", ".00删除1", ".0删除01")
     if(ext.size()>1&&ext[0]==L'.'){
         std::wstring digits;bool hasNonAscii=false,hasAsciiOther=false;
@@ -403,8 +407,13 @@ static std::optional<VolumeNumber> volumeNumber(const fs::path& file){
             else{hasAsciiOther=true;break;}
         }
         if(hasNonAscii&&!hasAsciiOther&&!digits.empty()&&digits.size()<=6)
-            return VolumeNumber{lower(file.stem().wstring())+L".",unsigned(std::stoul(digits))};
+            return unsigned(std::stoul(digits));
     }
+    return {};
+}
+bool isFirstNumberedVolume(const fs::path& file){return numberedExtension(file)==1;}
+static std::optional<VolumeNumber> volumeNumber(const fs::path& file){
+    if(auto index=numberedExtension(file))return VolumeNumber{lower(file.stem().wstring())+L".",*index};
     auto token=file.stem().wstring();auto at=token.size();
     while(at&&iswdigit(token[at-1]))--at;
     if(at==token.size()||token.size()-at>6)return {};
@@ -418,14 +427,6 @@ static size_t readFileHead(const fs::path& file,unsigned char* out,size_t maxByt
     BOOL ok=ReadFile(h,out,DWORD(maxBytes),&read,nullptr);
     CloseHandle(h);
     return ok?size_t(read):0;
-}
-static std::optional<SevenZipLayout> sevenZipLayoutFromBytes(const unsigned char* h,size_t n){
-    if(n<32||std::memcmp(h,"7z\xBC\xAF\x27\x1C",6))return {};
-    if((crcUpdate(0xffffffffu,h+12,20)^0xffffffffu)!=u32(h+8))return {};
-    auto u64=[](const unsigned char* p){uint64_t v=0;for(unsigned i=0;i<8;++i)v|=uint64_t(p[i])<<(i*8);return v;};
-    auto offset=u64(h+12),size=u64(h+20);
-    if(offset>UINT64_MAX-32||size>UINT64_MAX-32-offset)return {};
-    return SevenZipLayout{32+offset+size,32+offset,size,u32(h+28)};
 }
 struct VolumeDirectory {
     std::unordered_map<std::wstring,std::map<unsigned,std::vector<fs::path>>> numbered;
@@ -605,6 +606,247 @@ static fs::path findCaseSibling(const fs::path& expected){
     }
     return {};
 }
+
+using VolumePaths=std::vector<fs::path>;
+static constexpr unsigned zipTail=UINT32_MAX;
+
+// Rank names in the parent listing only. In large download batches prefer
+// related outer names (e.g. "4K (5)_1" and "4K (7)_2") over the first 64
+// alphabetical entries. Folder names never count as validation of a volume.
+static size_t siblingRank(const std::wstring& local,const std::wstring& other){
+    const auto mismatch=std::mismatch(local.begin(),local.end(),other.begin(),other.end());
+    size_t common=size_t(mismatch.first-local.begin());
+    auto a=local.rfind(L'_'),b=other.rfind(L'_');
+    bool alternate=a!=std::wstring::npos&&b!=std::wstring::npos
+        &&isAsciiDigits(local,a+1,local.size())&&isAsciiDigits(other,b+1,other.size())
+        &&local.compare(a,std::wstring::npos,other,b,std::wstring::npos)!=0;
+    return 2*common+unsigned(alternate);
+}
+
+static std::wstring stripCopyNumber(std::wstring name){
+    name=lower(std::move(name));
+    if(name.size()>=4&&name.back()==L')'){
+        auto open=name.rfind(L" (");
+        if(open!=std::wstring::npos&&open+2<name.size()-1&&isAsciiDigits(name,open+2,name.size()-1))
+            name.resize(open);
+    }
+    return name;
+}
+static bool sameRetryCopyFolder(const fs::path& a,const fs::path& b){
+    auto fa=a.parent_path().filename().wstring(),fb=b.parent_path().filename().wstring();
+    return !fa.empty()&&stripCopyNumber(fa)==stripCopyNumber(fb);
+}
+static bool sameFileFingerprint(const fs::path& a,const fs::path& b){
+    std::error_code ea,eb;
+    auto sa=fs::file_size(a,ea),sb=fs::file_size(b,eb);
+    if(ea||eb||sa!=sb)return false;
+    auto readSlice=[](const fs::path& p,uint64_t off,unsigned char* out,size_t len)->size_t{
+        HANDLE h=CreateFileW(p.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+        if(h==INVALID_HANDLE_VALUE)return 0;
+        LARGE_INTEGER li{};li.QuadPart=LONGLONG(off);
+        DWORD got=0;
+        if(SetFilePointerEx(h,li,nullptr,FILE_BEGIN))ReadFile(h,out,DWORD(len),&got,nullptr);
+        CloseHandle(h);return size_t(got);
+    };
+    unsigned char ha[4096],hb[4096];
+    size_t n=size_t(std::min<uint64_t>(sa,sizeof(ha)));
+    if(readSlice(a,0,ha,n)!=n||readSlice(b,0,hb,n)!=n||std::memcmp(ha,hb,n)!=0)return false;
+    if(sa>sizeof(ha)){
+        if(readSlice(a,sa-sizeof(ha),ha,sizeof(ha))!=sizeof(ha)||readSlice(b,sb-sizeof(hb),hb,sizeof(hb))!=sizeof(hb)||std::memcmp(ha,hb,sizeof(ha))!=0)return false;
+    }
+    return true;
+}
+
+// Only a failed local lookup can enter this path. Unlike local renamed-volume
+// recovery, never infer an arbitrary sibling's identity from its length.
+template<class Ordinal,class Validate>
+static std::optional<VolumePaths> siblingGroup(const fs::path& requested,const Progress& progress,
+                                              Ordinal ordinal,Validate validate){
+    constexpr unsigned maxSiblings=64,maxEntries=32768,maxParts=1024;
+    const auto local=requested.parent_path(),parent=local.parent_path();
+    auto ordinary=[](const fs::path& p,bool directory){
+        auto flags=GetFileAttributesW(p.c_str());
+        return flags!=INVALID_FILE_ATTRIBUTES&&!(flags&FILE_ATTRIBUTE_REPARSE_POINT)
+            &&bool(flags&FILE_ATTRIBUTE_DIRECTORY)==directory;
+    };
+    if(parent.empty()||parent==local||!ordinary(local,true)||!ordinary(parent,true))return {};
+
+    std::map<unsigned,fs::path> slots;
+    unsigned visited=0,siblings=0;
+    bool selected=false,foreign=false;
+    const auto key=pathKey(requested),localKey=pathKey(local);
+    auto collect=[&](const fs::path& folder,bool other){
+        std::error_code ec;
+        for(fs::directory_iterator it(folder,ec),end;!ec&&it!=end;it.increment(ec)){
+            if(++visited>maxEntries)return false;
+            if(visited%128==0)volumeProgress(progress,L"匹配相邻目录卷号",visited,0,ProgressUnit::Items);
+            const auto& p=it->path();
+            unsigned index=ordinal(p);
+            if(!index||!ordinary(p,false))continue;
+            // A second copy with DIFFERENT content or from an unrelated folder -> reject.
+            // Identical retry-copy folders (e.g. "4K (7)_2" vs "4K (7)_2 (2)") are deduplicated safely.
+            if(slots.size()>=maxParts)return false;
+            auto [itSlot,inserted]=slots.emplace(index,p);
+            if(!inserted){
+                if(sameRetryCopyFolder(itSlot->second,p)&&sameFileFingerprint(itSlot->second,p))continue;
+                return false;
+            }
+            selected|=pathKey(p)==key;
+            foreign|=other;
+        }
+        return !ec;
+    };
+    volumeProgress(progress,L"查找相邻目录分卷",0,0,ProgressUnit::Items);
+    if(!collect(local,false)||!selected)return {};
+    std::error_code ec;
+    const auto localName=lower(local.filename().wstring());
+    std::vector<std::pair<size_t,fs::path>> folders;
+    for(fs::directory_iterator it(parent,ec),end;!ec&&it!=end;it.increment(ec)){
+        if(++visited>maxEntries)return {};
+        if(visited%128==0)volumeProgress(progress,L"匹配相邻目录卷号",visited,0,ProgressUnit::Items);
+        std::error_code error;
+        if(!fs::is_directory(it->symlink_status(error))||error||pathKey(it->path())==localKey)continue;
+        folders.emplace_back(siblingRank(localName,lower(it->path().filename().wstring())),it->path());
+    }
+    if(ec)return {};
+    std::stable_sort(folders.begin(),folders.end(),[](const auto& a,const auto& b){return a.first>b.first;});
+    for(const auto& folder:folders){
+        if(siblings==maxSiblings)break;
+        if(!ordinary(folder.second,true))continue; // Also excludes Win32 junctions.
+        volumeProgress(progress,L"查找相邻目录分卷",++siblings,0,ProgressUnit::Items);
+        if(!collect(folder.second,true))return {};
+    }
+    if(!foreign)return {};
+    VolumePaths paths;
+    for(const auto& [index,p]:slots){
+        if(index!=zipTail&&index!=paths.size()+1)return {};
+        paths.push_back(p);
+    }
+    try{
+        if(validate(paths))return paths;
+    }catch(const Cancelled&){throw;}
+    catch(const std::runtime_error&){/* A candidate disappeared or is locked. Keep the local diagnostic. */}
+    return {};
+}
+
+static std::optional<VolumePaths> siblingSevenZip(const fs::path& path,const Progress& progress){
+    auto number=numberedExtension(path);
+    if(!number||!*number)return {};
+    auto stem=lower(path.stem().wstring());
+    return siblingGroup(path,progress,[&](const fs::path& p)->unsigned{
+        if(lower(p.stem().wstring())!=stem)return 0;
+        return numberedExtension(p).value_or(0);
+    },[&](const VolumePaths& parts){
+        unsigned char h[32]{};
+        auto layout=sevenZipLayoutFromBytes(h,readFileHead(parts.front(),h,sizeof(h)));
+        if(!layout||!layout->headerSize)return false;
+        uint64_t total=0;
+        for(size_t i=0;i<parts.size();++i){
+            volumeProgress(progress,L"核对分卷顺序",i,parts.size());
+            auto bytes=fs::file_size(parts[i]);
+            if(!bytes||bytes>layout->end-total)return false;
+            total+=bytes;
+        }
+        if(total!=layout->end)return false;
+        Input joined(parts);
+        return joined.size==total&&validNextHeader(joined,*layout,progress);
+    });
+}
+
+static std::optional<VolumePaths> siblingZip(const fs::path& path,const fs::path& base,
+                                             const std::wstring& decoy,const Progress& progress){
+    const auto prefix=lower(base.filename().wstring())+L".z",tail=lower(decoy);
+    return siblingGroup(path,progress,[&](const fs::path& p)->unsigned{
+        auto name=lower(p.filename().wstring());
+        if(!name.starts_with(prefix)||!name.ends_with(tail)||name.size()<prefix.size()+tail.size()+2)return 0;
+        auto num=name.substr(prefix.size(),name.size()-prefix.size()-tail.size());
+        if(num==L"ip")return zipTail;
+        if(num.size()>6||(num.size()>2&&num.front()==L'0')||!isAsciiDigits(num,0,num.size()))return 0;
+        return unsigned(std::stoul(num));
+    },[&](const VolumePaths& parts){
+        if(lower(parts.back().filename().wstring())!=prefix+L"ip"+tail)return false;
+        MappedFile last(parts.back());
+        if(splitZipDisks(last)!=parts.size())return false;
+        unsigned char h[4]{};
+        return readFileHead(parts.front(),h,4)==4&&(u32(h)==0x08074b50||u32(h)==0x04034b50);
+    });
+}
+
+static unsigned rarVersion(const fs::path& path){
+    unsigned char h[8]{};
+    auto n=readFileHead(path,h,sizeof(h));
+    if(n>=8&&!std::memcmp(h,"Rar!\x1a\x07\x01\x00",8))return 5;
+    if(n>=7&&!std::memcmp(h,"Rar!\x1a\x07\x00",7))return 4;
+    return 0;
+}
+
+// A consecutive local RAR prefix can still be incomplete. Only a CRC-checked
+// ENDARC with the next-volume flag warrants looking beyond that prefix.
+static std::optional<bool> rarNeedsNext(const fs::path& path,unsigned version){
+    if(!version)return {};
+    try{
+        MappedFile file(path);
+        const auto n=size_t(std::min<uint64_t>(file.size,1024));
+        if(n<7)return {};
+        const auto* tail=file.data+file.size-n;
+        for(size_t end=n;end>=7;--end){
+            if(version==5&&end>=8){
+                const auto* p=tail+end-8;
+                if(p[4]==3&&p[5]==5&&p[6]==4&&p[7]<=1&&u32(p)==crc32(p+4,4))return p[7]!=0;
+            }else if(version==4){
+                for(size_t len=7;len<=std::min<size_t>(end,20);++len){
+                    const auto* p=tail+end-len;
+                    if(p[2]==0x7b&&p[5]==len&&!p[6]&&uint16_t(u32(p))==uint16_t(crc32(p+2,len-2)))
+                        return (p[3]&1)!=0;
+                }
+            }
+            if(tail[end-1])break; // Only zero padding may follow the end record.
+        }
+    }catch(const std::runtime_error&){}
+    return {};
+}
+
+static std::optional<VolumePaths> siblingRar(const fs::path& path,const std::wstring& family,
+                                             bool legacy,const Progress& progress){
+    auto version=rarVersion(path);
+    if(!version)return {};
+    return siblingGroup(path,progress,[&](const fs::path& p)->unsigned{
+        unsigned number;
+        if(legacy){
+            if(lower(p.stem().wstring())!=family)return 0;
+            auto ext=lower(p.extension().wstring());
+            if(ext.starts_with(L".rar"))number=1;
+            else if(isOldRarExt(ext))number=2+100*(ext[1]-L'r')+10*(ext[2]-L'0')+ext[3]-L'0';
+            else return 0;
+        }else{
+            std::wstring prefix,digits;
+            if(!parsePartRar(p.filename().wstring(),prefix,digits)||prefix!=family||digits.size()>6)return 0;
+            number=unsigned(std::stoul(digits));
+        }
+        return number;
+    },[&](const VolumePaths& parts){
+        for(size_t i=0;i<parts.size();++i){
+            volumeProgress(progress,L"核对 RAR 分卷",i,parts.size());
+            if(rarVersion(parts[i])!=version||rarNeedsNext(parts[i],version)!=(i+1<parts.size()))return false;
+        }
+        return true;
+    });
+}
+
+static std::optional<VolumePaths> legacyRarFallback(const fs::path& first,const fs::path& path,const Progress& progress){
+    auto version=rarVersion(first);
+    if(!version)return {};
+    auto current=first;
+    // The native reader already knows how to open a complete .rar/.r00 set.
+    for(unsigned i=0;i<900&&rarNeedsNext(current,version)==true;++i){
+        volumeProgress(progress,L"核对 RAR 分卷",i);
+        wchar_t ext[8];swprintf(ext,8,L".%lc%02u",wchar_t(L'r'+i/100),i%100);
+        current.replace_extension(ext);
+        if(!fs::is_regular_file(current))return siblingRar(path,lower(first.stem().wstring()),true,progress);
+    }
+    return {};
+}
+
 std::vector<fs::path> resolveVolumes(const fs::path& file,const Progress& progress) {return VolumeResolver().resolve(file,progress);}
 std::vector<fs::path> VolumeResolver::resolve(const fs::path& file,const Progress& progress) {
     volumeProgress(progress,L"分析分卷",0);
@@ -623,7 +865,10 @@ std::vector<fs::path> VolumeResolver::resolve(const fs::path& file,const Progres
                     volumeProgress(progress,L"核对 ZIP 分卷",disk-1,*disks);
                     auto suffix=std::to_wstring(disk);if(suffix.size()<2)suffix.insert(0,2-suffix.size(),L'0');
                     auto part=findCaseSibling(fs::path(baseStem.wstring()+L".z"+suffix+decoyTail));
-                    if(part.empty())throw std::runtime_error("Missing ZIP volume ("+utf8((baseStem.filename().wstring()+L".z"+suffix+decoyTail))+")");
+                    if(part.empty()){
+                        if(auto group=siblingZip(path,baseStem,decoyTail,progress))return group;
+                        throw std::runtime_error("Missing ZIP volume ("+utf8((baseStem.filename().wstring()+L".z"+suffix+decoyTail))+")");
+                    }
                     parts.push_back(part);
                 }
                 parts.push_back(last);
@@ -631,6 +876,9 @@ std::vector<fs::path> VolumeResolver::resolve(const fs::path& file,const Progres
                 return parts;
             }
         }else if(numberedZip){
+            // .zNN also occurs at the end of the legacy RAR numbering range.
+            if(isOldRarExt(logicalExt)&&rarVersion(path))return {};
+            if(auto group=siblingZip(path,baseStem,decoyTail,progress))return group;
             auto firstPath=findCaseSibling(fs::path(baseStem.wstring()+L".z01"+decoyTail));
             unsigned char magic[4]{};
             if(readFileHead(!firstPath.empty()?firstPath:path,magic,4)==4&&!std::memcmp(magic,"PK\x07\x08",4))
@@ -642,6 +890,7 @@ std::vector<fs::path> VolumeResolver::resolve(const fs::path& file,const Progres
     if(auto decoy=stripDecoyExt(path)){
         if(auto parts=trySplitZip(decoy->base,decoy->innerExt,decoy->decoyExt))return *parts;
     }
+    bool incompleteSevenZip=false;
     {
         unsigned char head[32]{};
         if(readFileHead(path,head,sizeof(head))==sizeof(head)){
@@ -649,6 +898,7 @@ std::vector<fs::path> VolumeResolver::resolve(const fs::path& file,const Progres
                 std::error_code ec;auto fsize=fs::file_size(path,ec);
                 if(!ec&&layout->end<=fsize)return {path};
                 if(auto group=completeSevenZipGroup(path,path,directory(path.parent_path(),progress),progress))return *group;
+                incompleteSevenZip=!ec;
             }
         }
     }
@@ -669,6 +919,7 @@ std::vector<fs::path> VolumeResolver::resolve(const fs::path& file,const Progres
             }
             if(zipFromTail(Input({path})))return {path};
             if(auto group=findRenamed(path,progress))return *group;
+            if(auto group=siblingSevenZip(path,progress))return *group;
             throw std::runtime_error("Missing first volume (.001). Add all volumes in order.");
         }
         if(auto group=completeSevenZipGroup(first,path,directory(path.parent_path(),progress),progress))return *group;
@@ -690,6 +941,9 @@ std::vector<fs::path> VolumeResolver::resolve(const fs::path& file,const Progres
             total+=fs::file_size(p);
             if(firstLayout&&total>=firstLayout->end)break;
         }
+        if(firstLayout&&total<firstLayout->end){
+            if(auto group=siblingSevenZip(path,progress))return *group;
+        }
         if(std::none_of(out.begin(),out.end(),[&](const auto& p){return pathKey(p)==pathKey(path);})){
             if(!firstLayout||total<firstLayout->end)throw std::runtime_error("Missing middle volume");
             throw std::runtime_error("Selected file is outside the available volume group");
@@ -698,7 +952,11 @@ std::vector<fs::path> VolumeResolver::resolve(const fs::path& file,const Progres
     }
     if(isOldRarExt(ext)) {
         auto first=path;first.replace_extension(L".rar");
-        if(!fs::exists(first))throw std::runtime_error("Missing first RAR volume (.rar)");
+        if(!fs::exists(first)){
+            if(auto group=siblingRar(path,lower(path.stem().wstring()),true,progress))return *group;
+            throw std::runtime_error("Missing first RAR volume (.rar)");
+        }
+        if(auto group=legacyRarFallback(first,path,progress))return *group;
         return {first};
     }
     auto filename=path.filename().wstring();
@@ -719,16 +977,31 @@ std::vector<fs::path> VolumeResolver::resolve(const fs::path& file,const Progres
                 parts.emplace_back(unsigned(index),entry.path());
             }
             std::sort(parts.begin(),parts.end());
-            if(parts.empty()||parts.front().first!=1)throw std::runtime_error("Missing first RAR volume");
+            if(parts.empty()||parts.front().first!=1){
+                if(auto group=siblingRar(path,partPrefix,false,progress))return *group;
+                throw std::runtime_error("Missing first RAR volume");
+            }
             std::vector<fs::path> out;
             for(const auto& [index,p]:parts) {
                 volumeProgress(progress,L"核对分卷顺序",out.size(),parts.size());
                 if(index<out.size()+1)throw std::runtime_error("Ambiguous RAR volumes: multiple files have the same part number");
-                if(index!=out.size()+1)throw std::runtime_error("Missing RAR volume "+std::to_string(out.size()+1));
+                if(index!=out.size()+1){
+                    if(auto group=siblingRar(path,partPrefix,false,progress))return *group;
+                    throw std::runtime_error("Missing RAR volume "+std::to_string(out.size()+1));
+                }
                 out.push_back(p);
+            }
+            if(rarNeedsNext(out.back(),rarVersion(out.back()))==true){
+                if(auto group=siblingRar(path,partPrefix,false,progress))return *group;
             }
             return out; // Native volume resolver maps the real files without renaming or copying.
         }
+    }
+    // A noisy suffix (1049.rarSC) is a hint, not enough to claim a RAR.
+    // Keep its real name, and never interpret the numeric basename as a part.
+    if(lower(ext).starts_with(L".rar")&&rarVersion(path)){
+        if(auto group=legacyRarFallback(path,path,progress))return *group;
+        return {path};
     }
     // A renamed raw 7z split can keep a numeric stem (scene01.mp4, scene02.mp4).
     // Accept it only when both 7z metadata CRCs validate across the assembled view.
@@ -750,6 +1023,9 @@ std::vector<fs::path> VolumeResolver::resolve(const fs::path& file,const Progres
         }
     }
     if(auto group=findRenamed(path,progress))return *group;
+    if(incompleteSevenZip||numberedExtension(path).value_or(0)>1){
+        if(auto group=siblingSevenZip(path,progress))return *group;
+    }
     return {path};
 }
 static std::optional<Input> zipFromTail(const Input& raw,uint64_t endLimit) {

@@ -3,7 +3,7 @@
   "files": [
     {
       "name": "T解压.exe",
-      "bytes": 1320960
+      "bytes": 1370112
     },
     {
       "name": "7z.dll",
@@ -30,10 +30,10 @@
       "bytes": 46106
     }
   ],
-  "total_bytes": 6579385,
+  "total_bytes": 6628537,
   "zip_name": "TUnpack-1.0.0-windows-x64.zip",
-  "zip_bytes": 3047891,
-  "sha256": "4f73bdfdd5908c72a8366bb4b940ba23addbe3ef1e71770a4b606ae127b9494a",
+  "zip_bytes": 3069608,
+  "sha256": "8b19e6d12d00671bf58675302d8b82a3375caae2a68a663fbbff8d784595828f",
   "resource_check": "PASS TUnpack brand metadata and nine native ICO sizes; no window created",
   "zip_crc_check": true,
   "published": false

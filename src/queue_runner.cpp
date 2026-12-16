@@ -37,6 +37,8 @@ void executeTask(Task task,Queue& queue,Engine& engine,const Options& options,
         }
         auto taskOptions=applySettings(options,task.settings);
         taskOptions.allowContainer=task.allowContainer;taskOptions.volumesResolved=resolved;
+        taskOptions.manualVolumes=task.manualVolumes;
+        taskOptions.smartBruteforce=task.smartBruteforce||options.smartBruteforce;
         taskOptions.threads=taskThreads;
         taskOptions.outputReady=[&](const auto& output){queue.outputReady(task.id,output);notify(task.id);if(options.outputReady)options.outputReady(output);};
         taskOptions.retainSources=[&](const auto& actual,const auto& rootVolumes){

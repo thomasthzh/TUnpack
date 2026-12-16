@@ -27,7 +27,7 @@ std::wstring errorText(const std::exception& error){
     if(message.starts_with("Cannot open archive:"))return L"未能打开：密码未匹配、分卷不完整，或文件损坏。改名的分卷请用“手工分卷”指定顺序。";
     if(message.starts_with("Missing first"))return L"找不到首卷，请补齐首卷，或用“手工分卷”按顺序加入全部文件。";
     if(message.starts_with("Missing RAR volume"))return L"RAR 分卷中间有缺卷，请补齐后再解压。";
-    if(message.starts_with("Missing ZIP volume"))return L"ZIP 分卷不完整，请补齐 "+wide(message.substr(19))+L"；.z01 起的各卷与末卷 .zip 应放在同一目录，原文件保留。";
+    if(message.starts_with("Missing ZIP volume"))return L"ZIP 分卷不完整，请补齐 "+wide(message.substr(19))+L"；请将 .z01 起的各卷与末卷 .zip 放在同一目录或相邻目录，原文件保留。";
     if(message.starts_with("Missing middle volume"))return L"分卷不连续，请补齐缺失卷，或用“手工分卷”确认文件和顺序。";
     if(message.starts_with("Ambiguous RAR volumes"))return L"同一卷号存在多个 RAR 文件，请用“手工分卷”确认文件和顺序。";
     if(message.starts_with("Ambiguous split volume"))return L"找到多个可能的分卷，请用“手工分卷”确认顺序；原文件保留。";
@@ -578,7 +578,7 @@ Result Engine::inspectInput(const std::vector<fs::path>& files,const Options& op
 static std::mutex gOutputDirMutex;
 static fs::path createUniqueOutputFolder(const fs::path& source,const fs::path& parent) {
     auto name=source.stem().wstring();
-    if(lower(source.extension().wstring())==L".001") name=source.stem().stem().wstring();
+    if(isFirstNumberedVolume(source))name=source.stem().stem().wstring();
     std::scoped_lock lock(gOutputDirMutex);
     auto target=uniquePath((parent.empty()?source.parent_path():parent)/name);
     fs::create_directories(target);
@@ -805,6 +805,40 @@ static std::vector<fs::path> participatingVolumes(const Opened& opened) {
     paths.resize(expected);
     return paths;
 }
+static void appendSmartBruteforce(const fs::path& file,std::vector<std::wstring>& ranked){
+    std::unordered_set<std::wstring> seen(ranked.begin(),ranked.end());
+    auto push=[&](std::wstring v){if(!v.empty()&&seen.insert(v).second)ranked.push_back(std::move(v));};
+    // Tier 1: Filename & parent directory derivations + top common netdisk passwords
+    auto stem=file.stem().wstring();
+    push(stem);push(lower(stem));
+    std::wstring digitsOnly;
+    for(wchar_t c:stem)if(c>=L'0'&&c<=L'9')digitsOnly.push_back(c);
+    if(digitsOnly.size()>=2&&digitsOnly.size()<=12)push(digitsOnly);
+    if(file.has_parent_path()){
+        auto pdir=file.parent_path().filename().wstring();
+        push(pdir);push(lower(pdir));
+    }
+    static const wchar_t* const common[]={
+        L"123",L"1234",L"12345",L"123456",L"1234567",L"12345678",L"123456789",L"1234567890",
+        L"0000",L"000000",L"1111",L"111111",L"2222",L"222222",L"333333",L"444444",
+        L"520",L"5201314",L"555555",L"666",L"6666",L"666666",L"777777",L"888",L"8888",L"888888",L"999999",
+        L"012345",L"654321",L"123123",L"112233",L"123321",L"147258",L"2580",L"147258369",
+        L"password",L"admin",L"root",L"test",L"qwerty",L"asdfgh",L"zxcvbnm",
+        L"abc123",L"a123456",L"aa123456",L"abc123456",L"1qaz2wsx",L"qwer1234",L"1234qwer",
+        L"2020",L"2021",L"2022",L"2023",L"2024",L"2025",L"2026"
+    };
+    for(const wchar_t* w:common)push(w);
+    // Tier 2: Bounded 1..4-digit numeric PINs (0..9, 00..99, 000..999, 0000..9999 = 11,110 candidates)
+    ranked.reserve(ranked.size()+11110);
+    wchar_t buf[8];
+    for(unsigned d=1;d<=4;++d){
+        unsigned lim=1;for(unsigned k=0;k<d;++k)lim*=10;
+        for(unsigned v=0;v<lim;++v){
+            swprintf(buf,8,L"%0*u",int(d),v);
+            push(buf);
+        }
+    }
+}
 void Engine::extractOne(const std::vector<fs::path>& files,const Options& options,const Progress& progress,
                         const std::wstring& preferred,unsigned depth,Result& result,std::vector<fs::path>& cleanup,std::vector<fs::path>& rootVolumes) {
     if(depth>32) throw std::runtime_error("Nested archive depth exceeds 32; remaining archive kept");
@@ -814,6 +848,7 @@ void Engine::extractOne(const std::vector<fs::path>& files,const Options& option
     try{
         Input raw(files.size()==1&&!options.volumesResolved?resolveVolumes(files.front(),progress):files);
         auto ranked=passwords_.ranked(raw.path,!options.password.empty()?options.password:preferred);
+        if(options.smartBruteforce)appendSmartBruteforce(raw.path,ranked);
         opened=selectArchive(library_,raw,ranked,progress,options.deep,current,used);
         if(opened->source.missingVolume)throw std::runtime_error("Missing first volume; only continuation metadata is present");
         if(documentContainer(*opened->reader)) {
@@ -879,7 +914,7 @@ void Engine::extractOne(const std::vector<fs::path>& files,const Options& option
         if(progress && !progress(L"检查嵌套压缩包",0,0,ProgressUnit::None)) throw Cancelled();
         std::vector<fs::path> volumes{child};bool resolved=false;
         try{volumes=childVolumes.resolve(child,progress);resolved=true;}catch(const Cancelled&){throw;}catch(const std::exception&){}
-        Options nested=options;nested.output=child.parent_path();nested.volumesResolved=resolved;
+        Options nested=options;nested.output=child.parent_path();nested.volumesResolved=resolved;nested.manualVolumes=false;
         auto volumeKey=lower(volumes.front().wstring());
         if(handled.contains(volumeKey))continue;
         bool likely=archiveExtension(child)||volumes.size()>1;
@@ -916,9 +951,24 @@ Result Engine::extract(const std::vector<fs::path>& files,const Options& options
         // All mappings/readers are closed, all nested outputs succeeded before any source recycling.
         result.sources=cleanup;
         bool retained=options.retainSources&&options.retainSources(cleanup,rootVolumes);
+        // Automatic resolution is permission to read, not to recycle a sibling
+        // task's output. CLI path lists and explicit GUI groups retain their policy.
+        const bool manual=options.manualVolumes||(!options.volumesResolved&&files.size()>1);
+        bool borrowed=options.recycle&&!manual&&std::any_of(rootVolumes.begin(),rootVolumes.end(),[&](const auto& p){
+            return p.parent_path()!=rootVolumes.front().parent_path();
+        });
+        // extractOne appends the root set last. Check nested inputs separately.
+        if(options.recycle&&!borrowed&&cleanup.size()>rootVolumes.size()){
+            const auto root=fs::absolute(result.output).lexically_normal();
+            borrowed=std::any_of(cleanup.begin(),cleanup.end()-ptrdiff_t(rootVolumes.size()),[&](const auto& p){
+                auto relative=p.lexically_normal().lexically_relative(root);
+                return relative.empty()||relative.is_absolute()||*relative.begin()==L"..";
+            });
+        }
         result.ok=true;
         result.status=L"extracted";result.passwordVerified=result.encrypted;
-        if(options.recycle&&retained)result.note=L"解压完成；后续任务仍需读取这些原包，已保留。";
+        if(borrowed)result.note=L"解压完成；自动配卷使用了其他目录的文件，已保留全部原包。";
+        else if(options.recycle&&retained)result.note=L"解压完成；后续任务仍需读取这些原包，已保留。";
         else if(options.recycle && !recycleFiles(cleanup,progress)) result.note=L"解压完成；部分原包未能移入回收站";
         else result.note=options.recycle?L"解压完成，原包已移入回收站":L"解压完成，已保留原包";
         if(result.recovered)result.note+=L"；已重建压缩包头";

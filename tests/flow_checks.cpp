@@ -84,6 +84,94 @@ int wmain(int argc,wchar_t** argv){
         Queue q;auto t=task(renamed[2]);t.manualVolumes=true;t.files={renamed[2],renamed[0]};auto id=q.add(t);f.run(q);require(q.get(id)->state==State::Attention,"bad order accepted");
         require(q.setVolumes(id,renamed),"cannot save corrected group");f.run(q);require(q.get(id)->state==State::Done&&q.get(id)->manualVolumes&&q.get(id)->files==renamed&&f.hasPayload(q.get(id)->result.output),"manual correction failed");
     });
+    check("Sibling 7z: noisy first and TMP stems, either entry, scan, queue and nested extraction",[&]{
+        Fixture f(root,L"sibling-seven");
+        auto bytes=read(f.archive({f.payloadFile},L"whole.7z"));
+        auto cut=bytes.size()/2;
+        auto inbox=f.folder/L"inbox";
+        std::vector<fs::path> parts{inbox/L"4K (5)_1/XR.7z.00删除1",inbox/L"4K (7)_2/XR.7z.002"};
+        write(parts[0],bytes.substr(0,cut));write(parts[1],bytes.substr(cut));
+        for(const auto& p:parts)require(resolveVolumes(p)==parts,"sibling 7z order differs by entry");
+        Queue q;auto id=q.add(task(inbox,Action::Scan));f.run(q);
+        auto tasks=q.snapshot();
+        require(q.get(id)->result.archives==1&&tasks.size()==2&&tasks.back().files==parts,"sibling scan duplicated or lost group");
+        require(tasks.back().state==State::Done&&f.hasPayload(tasks.back().result.output)&&tasks.back().result.output.filename()==L"XR","sibling queue output mismatch");
+        std::vector<fs::path> tmp{inbox/L"旋转/357.TMP.001",inbox/L"大笑/357.TMP.002"};
+        write(tmp[0],bytes.substr(0,cut));write(tmp[1],bytes.substr(cut));
+        auto verify=f.options;verify.verifyData=true;
+        for(const auto& p:tmp){
+            auto r=f.engine.inspect({p},verify);
+            require(r.ok&&r.sources==tmp&&r.attempts==0,"TMP failed full verification");
+        }
+        auto first=f.folder/L"XG.7z.0删除01";write(first,bytes.substr(0,cut));
+        auto outer=f.archive({first},L"outer.zip");
+        auto other=f.options.output/L"other/XG.7z.002";write(other,bytes.substr(cut));
+        // A mandatory retention callback independently prevents shell recycling.
+        auto guarded=f.options;guarded.recycle=true;
+        guarded.retainSources=[](const auto&,const auto&){return true;};
+        auto nested=f.engine.extract({outer},guarded);
+        require(nested.ok&&nested.archives==2&&f.hasPayload(nested.output)&&read(other)==bytes.substr(cut),"outer archive missed sibling continuation");
+        require(nested.sources==std::vector<fs::path>{nested.output/first.filename(),other,outer},"nested source tracking lost sibling");
+        auto direct=f.engine.extract({parts.back()},guarded);
+        require(direct.ok&&direct.note.find(L"自动配卷")!=std::wstring::npos&&nested.note.find(L"自动配卷")!=std::wstring::npos,"borrowed set was not protected");
+    });
+    check("Sibling 7z requires exact family, contiguous slots and CRC; local sets win",[&]{
+        Fixture f(root,L"sibling-gates");
+        auto bytes=read(f.archive({f.payloadFile},L"whole.7z"));
+        auto cut=bytes.size()/2;
+        auto first=f.folder/L"a/TX.7z.0删除01",second=f.folder/L"b/TX.7z.002";
+        write(first,bytes.substr(0,cut));
+        write(f.folder/L"b/unrelated.7z.002",bytes.substr(cut));
+        write(f.folder/L"b/sub/TX.7z.002",bytes.substr(cut));
+        require(resolveVolumes(first)==std::vector<fs::path>{first},"unrelated family or grandchild joined");
+        auto bad=bytes.substr(cut);bad.back()^=1;write(second,bad);
+        auto missing=f.engine.inspect({first},f.options);
+        require(!missing.ok&&missing.status==L"missing_volume"&&!missing.attempts,"bad CRC changed local failure");
+        bool cancelled=false;
+        try{resolveVolumes(first,[](std::wstring phase,uint64_t,uint64_t,ProgressUnit){return phase!=L"查找相邻目录分卷";});}
+        catch(const Cancelled&){cancelled=true;}
+        require(cancelled,"sibling search swallowed cancellation");
+        write(f.folder/L"c/TX.7z.002",bytes.substr(cut));
+        require(resolveVolumes(first).size()==1,"duplicate sibling slot guessed");
+        auto local=first.parent_path()/L"TX.7z.002";write(local,bytes.substr(cut));
+        auto localOnly=[](std::wstring phase,uint64_t,uint64_t,ProgressUnit){return phase!=L"查找相邻目录分卷";};
+        require(resolveVolumes(first,localOnly)==std::vector<fs::path>{first,local},"local complete group consulted siblings");
+        auto head=f.folder/L"limit/4K (5)_1/limited.7z.001";write(head,bytes.substr(0,cut));
+        for(unsigned i=0;i<70;++i)fs::create_directories(f.folder/L"limit"/std::to_wstring(i));
+        auto tail=f.folder/L"limit/4K (7)_2/limited.7z.002";write(tail,bytes.substr(cut));
+        uint64_t visited=0;
+        auto group=resolveVolumes(head,[&](std::wstring phase,uint64_t n,uint64_t,ProgressUnit){if(phase==L"查找相邻目录分卷")visited=n;return true;});
+        require(visited==64&&group==std::vector<fs::path>{head,tail},"sibling directory budget or name priority changed");
+    });
+    check("Sibling RAR4 and RAR5: physical order, terminal marker, magic, noisy suffix",[&]{
+        Fixture f(root,L"sibling-rar");auto verify=f.options;verify.verifyData=true;
+        for(bool legacy:{false,true}){
+            auto prefix=f.folder/(legacy?L"old":L"new");
+            std::vector<fs::path> parts;
+            for(unsigned i=0;i<3;++i){
+                std::wstring ext=legacy?(i==0?L"rar":i==1?L"r00":L"r01"):L"part"+std::to_wstring(i+1)+L".rar";
+                auto name=L"clouds.jpg."+ext;
+                auto p=prefix/std::to_wstring(i)/name;
+                write(p,read(fixtures/L"split"/name));parts.push_back(p);
+            }
+            for(const auto& p:parts){
+                auto r=f.engine.inspect({p},verify);
+                require(r.ok&&r.type==L"rar"&&r.sources==parts&&r.bytes==478883,"sibling RAR set not verified");
+            }
+            write(prefix/L"more/clouds.jpg.part4.rar",read(fixtures/L"split/clouds.jpg.part3.rar"));
+            if(!legacy)require(resolveVolumes(parts.front()).size()==1,"accepted extra part after ENDARC");
+        }
+        auto plain=f.folder/L"1049.rarSC";
+        write(plain,read(fixtures/L"single_file/clouds.jpg.rar4.rar"));
+        auto r=f.engine.inspect({plain},verify);
+        require(r.ok&&r.type==L"rar"&&r.sources==std::vector<fs::path>{plain},"trailing RAR noise affected detection");
+        auto p=f.folder/L"bad/first/test.part1.rar";
+        write(p,read(fixtures/L"split/clouds.jpg.part1.rar"));
+        write(f.folder/L"bad/second/test.part2.rar","not a RAR");
+        write(f.folder/L"bad/second/another.part2.rar",read(fixtures/L"split/clouds.jpg.part2.rar"));
+        write(f.folder/L"bad/third/test.part3.rar",read(fixtures/L"split/clouds.jpg.part3.rar"));
+        require(resolveVolumes(p)==std::vector<fs::path>{p},"RAR family or magic gate bypassed");
+    });
     check("Automatic incomplete group -> newly added renamed tail -> retry within same batch",[&]{
         Fixture f(root,L"auto-refresh");auto full=f.archive({f.payloadFile},L"whole.7z");auto bytes=read(full);size_t part=(bytes.size()+2)/3;
         auto first=f.folder/L"set.7z.001",second=f.folder/L"set.7z.002",tail=f.folder/L"set.7z.003.docx";write(first,bytes.substr(0,part));write(second,bytes.substr(part,part));

@@ -168,7 +168,11 @@ unsigned Queue::reorder(const std::vector<uint64_t>& ids,QueueMove direction){
 }
 unsigned Queue::retry(const std::vector<uint64_t>& ids){
  std::set<uint64_t> selected(ids.begin(),ids.end());std::scoped_lock lock(mutex_);unsigned changed=0;
- for(auto& t:tasks_)if(selected.contains(t.id)&&t.state!=State::Running){if(std::any_of(t.files.begin(),t.files.end(),[&](const auto& f){return runningSources_.contains(pathKey(f));}))continue;index(t,-1);t.state=State::Waiting;t.paused=false;t.refreshVolumes=true;t.phase=L"等待重试";t.percent=-1;t.result={};index(t,1);++changed;}if(changed)++revision_;return changed;
+ for(auto& t:tasks_)if(selected.contains(t.id)&&t.state!=State::Running){if(std::any_of(t.files.begin(),t.files.end(),[&](const auto& f){return runningSources_.contains(pathKey(f));}))continue;index(t,-1);t.state=State::Waiting;t.paused=false;t.smartBruteforce=false;t.refreshVolumes=true;t.phase=L"等待重试";t.percent=-1;t.result={};index(t,1);++changed;}if(changed)++revision_;return changed;
+}
+unsigned Queue::retryWithBruteforce(const std::vector<uint64_t>& ids){
+ std::set<uint64_t> selected(ids.begin(),ids.end());std::scoped_lock lock(mutex_);unsigned changed=0;
+ for(auto& t:tasks_)if(selected.contains(t.id)&&t.state!=State::Running){if(std::any_of(t.files.begin(),t.files.end(),[&](const auto& f){return runningSources_.contains(pathKey(f));}))continue;index(t,-1);t.state=State::Waiting;t.paused=false;t.smartBruteforce=true;t.refreshVolumes=true;t.phase=L"等待智能破密";t.percent=-1;t.result={};index(t,1);++changed;}if(changed)++revision_;return changed;
 }
 unsigned Queue::setAction(const std::vector<uint64_t>& ids,Action action,bool container){
  std::set<uint64_t> selected(ids.begin(),ids.end());std::scoped_lock lock(mutex_);unsigned changed=0;

@@ -110,4 +110,5 @@ uint32_t crc32(const void* data,size_t size);
 struct SevenZipLayout { uint64_t end,headerOffset,headerSize;uint32_t headerCrc; };
 std::optional<SevenZipLayout> sevenZipLayout(const Input& input);
 bool archiveExtension(const fs::path& file);
+bool isFirstNumberedVolume(const fs::path& file);
 }

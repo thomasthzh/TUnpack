@@ -17,10 +17,14 @@ struct Options {
     bool verifyData=false;
     // Only the current input set has been resolved; nested inputs set their own value.
     bool volumesResolved=false;
+    // Runtime provenance only: a queued manual set was explicitly ordered by the caller.
+    bool manualVolumes=false;
     // 0 = auto parallel threads for eligible archives, 1 = serial, >1 = explicit cap.
     unsigned threads=0;
     // Smart extraction: avoid double-nested folder when archive contains a single root folder.
     bool smartFolder=false;
+    // Bounded high-speed dictionary + 1..4-digit PIN recovery when explicit password book misses.
+    bool smartBruteforce=false;
     std::vector<std::wstring> includePatterns;
     std::vector<std::wstring> excludePatterns;
     std::wstring password;
