@@ -431,5 +431,22 @@ int wmain(int argc,wchar_t** argv){
             require(actual=="parallel-task-"+std::to_string(i)+"\n"+std::string(4096,char('a'+i)),"parallel queue content mismatch");
         }
     });
+    check("Unencrypted ZIP, 7z and RAR skip PasswordBook::ranked() across list, inspect, extract and restore",[&]{
+        Fixture f(root,L"lazy-ranking-unencrypted");
+        auto plainZip=f.archive({f.payloadFile},L"plain.zip");
+        auto plain7z=f.archive({f.payloadFile},L"plain.7z");
+        auto plainRar=f.folder/L"plain.rar";
+        write(plainRar,read(fixtures/L"single_file/clouds.jpg.rar4.rar"));
+        f.book.add({L"unused-saved-password"});
+        auto opts=f.options;opts.recursive=false;
+        auto before=f.book.rankedCalls();
+        for(const auto& archive:{plainZip,plain7z,plainRar}){
+            require(f.engine.list({archive},opts).ok,"unencrypted list failed");
+            require(f.engine.inspect({archive},opts).ok,"unencrypted inspect failed");
+            require(f.engine.extract({archive},opts).ok,"unencrypted extract failed");
+            require(f.engine.restore({archive},opts).ok,"unencrypted restore failed");
+        }
+        require(f.book.rankedCalls()==before,"unencrypted ZIP/7z/RAR invoked PasswordBook::ranked()");
+    });
     std::cout<<passed<<'/'<<total<<" full production queue flows passed; no windows, no recycling, generated sources retained.\n";return passed==total?0:1;
 }

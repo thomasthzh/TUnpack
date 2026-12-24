@@ -174,6 +174,69 @@ int wmain(int argc,wchar_t** argv){
     check("Repeated inner preparation uses queue deduplication without resetting parent history",[]{
         Queue q;auto id=q.add(input(L"outer.zip"));q.takeNext();Result failure;failure.output=L"C:\\output\\outer";failure.failedFile=failure.output/L"inner.zip";failure.status=L"password_required";q.finish(id,failure,false);auto parent=q.get(id).value();auto child=nestedTask(parent,{L"C:\\batch",true,false,true});auto added=q.add(*child);require(added&&!q.add(*child)&&q.counts().waiting==1&&q.counts().attention==1&&q.get(id)->result.failedFile==failure.failedFile&&q.get(id)->result.output==failure.output,"duplicate preparation changed parent or auto-started child");require(q.takeNext()->id==added&&q.get(id)->state==State::Attention,"dispatch repeated outer instead of inner");
     });
+    if(argc>1)check("Directory hint cache reuses hints and invalidates immediately on create or update",[&]{
+        auto folder=uniquePath(fs::path(argv[1])/L"hint-cache");fs::create_directories(folder);
+        auto put=[&](const fs::path& name,const std::string& bytes){std::ofstream out(folder/name,std::ios::binary|std::ios::trunc);out.write(bytes.data(),std::streamsize(bytes.size()));require(bool(out),"hint fixture write failed");};
+        PasswordBook book(folder/L"isolated.dpapi");
+        auto archiveA=folder/L"a.7z",archiveB=folder/L"b.7z";
+        // No hint files initially -> first call caches empty hints, second call hits cache.
+        auto empty1=book.ranked(archiveA);require(empty1==std::vector<std::wstring>{L""}&&book.hintFileReads()==0,"unexpected hint read on empty dir");
+        auto empty2=book.ranked(archiveB);require(empty2==std::vector<std::wstring>{L""}&&book.hintCacheHits()>=1,"empty dir did not hit hint cache");
+        // Creating password.txt immediately invalidates the cached directory entry.
+        put(L"password.txt","created-hint-one\n");
+        auto created=book.ranked(archiveA);require(created.size()==2&&created[1]==L"created-hint-one"&&book.hintFileReads()==1,"creating password.txt did not invalidate hint cache");
+        auto hitsBefore=book.hintCacheHits(),readsBefore=book.hintFileReads();
+        for(unsigned i=0;i<5;++i){
+            auto cached=book.ranked(folder/(L"item-"+std::to_wstring(i)+L".7z"));
+            require(cached.size()==2&&cached[1]==L"created-hint-one","cached hint mismatch");
+        }
+        require(book.hintFileReads()==readsBefore&&book.hintCacheHits()==hitsBefore+5,"repeated archives in same directory re-read hint files");
+        // Updating password.txt immediately invalidates the cached directory entry.
+        put(L"password.txt","updated-hint-two-longer\n");
+        auto updated=book.ranked(archiveB);require(updated.size()==2&&updated[1]==L"updated-hint-two-longer"&&book.hintFileReads()==readsBefore+1,"updating password.txt did not invalidate hint cache");
+    });
+    if(argc>1)check("8-worker PasswordBook persistence keeps snapshot and preview responsive",[&]{
+        auto folder=uniquePath(fs::path(argv[1])/L"password-concurrency");fs::create_directories(folder);
+        auto file=folder/L"isolated.dpapi";
+        PasswordBook book(file);
+        std::vector<std::wstring> seed;for(unsigned i=0;i<200;++i)seed.push_back(L"seed-pass-"+std::to_wstring(i));
+        book.add(seed);
+        std::atomic_bool done{false};
+        std::atomic<uint64_t> maxReadUs{0},readOps{0};
+        std::jthread reader([&]{
+            std::vector<std::wstring> draft{L"seed-pass-0",L"new-draft-candidate"};
+            while(!done.load(std::memory_order_relaxed)){
+                auto t0=std::chrono::steady_clock::now();
+                auto snap=book.snapshot();
+                auto prev=book.preview(draft);
+                auto us=uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-t0).count());
+                uint64_t cur=maxReadUs.load(std::memory_order_relaxed);
+                while(us>cur&&!maxReadUs.compare_exchange_weak(cur,us,std::memory_order_relaxed)){}
+                require(snap.size()>=200&&prev.added==1&&prev.duplicates==1,"concurrent snapshot/preview saw inconsistent state");
+                readOps.fetch_add(1,std::memory_order_relaxed);
+            }
+        });
+        std::vector<std::jthread> workers;
+        for(unsigned w=0;w<8;++w){
+            workers.emplace_back([&,w]{
+                for(unsigned i=0;i<8;++i){
+                    book.success(L"worker-"+std::to_wstring(w)+L"-key",folder/(L"arch-"+std::to_wstring(w)+L"-"+std::to_wstring(i)+L".7z"));
+                }
+            });
+        }
+        for(auto& t:workers)t.join();
+        done.store(true,std::memory_order_relaxed);
+        reader.join();
+        PasswordBook reloaded(file);
+        require(reloaded.count()==208,"concurrent worker updates were not durably persisted");
+        for(unsigned w=0;w<8;++w){
+            auto snap=reloaded.snapshot();
+            auto key=L"worker-"+std::to_wstring(w)+L"-key";
+            auto it=std::find_if(snap.begin(),snap.end(),[&](const Password& p){return p.value==key;});
+            require(it!=snap.end()&&it->uses==8,"worker usage count lost on disk");
+        }
+        std::cout<<"8-worker PasswordBook reader ops: "<<readOps.load()<<", max snapshot+preview us: "<<maxReadUs.load()<<'\n';
+    });
     std::cout<<passed<<'/'<<total<<" UI model checks passed; no windows created.\n";
     return passed==total?0:1;
 }

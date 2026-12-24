@@ -38,14 +38,20 @@ PasswordBook::PasswordBook(fs::path file) : file_(std::move(file)) {
         entries_.push_back(std::move(p));
     }
 }
-void PasswordBook::saveLocked() {
-    std::string data; put64(data,entries_.size());
-    for(const auto& p:entries_) { putString(data,p.value); put64(data,p.uses); put64(data,p.last); putString(data,p.directory); }
-    DATA_BLOB source{DWORD(data.size()),reinterpret_cast<BYTE*>(data.data())}, encrypted{};
+static std::string serializeEntries(const std::vector<Password>& entries) {
+    std::string data; put64(data,entries.size());
+    for(const auto& p:entries) { putString(data,p.value); put64(data,p.uses); put64(data,p.last); putString(data,p.directory); }
+    return data;
+}
+void PasswordBook::persistSnapshot(uint64_t targetVersion,const std::string& plaintext) {
+    std::scoped_lock saveLock(saveMutex_);
+    if(persistedVersion_>=targetVersion) return;
+    DATA_BLOB source{DWORD(plaintext.size()),reinterpret_cast<BYTE*>(const_cast<char*>(plaintext.data()))}, encrypted{};
     if(!CryptProtectData(&source,L"T解压密码本",nullptr,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&encrypted))
         throw std::runtime_error("Cannot save password database");
     std::string bytes(reinterpret_cast<char*>(encrypted.pbData),encrypted.cbData);LocalFree(encrypted.pbData);
     storage::atomicWrite(file_,bytes);
+    persistedVersion_=targetVersion;
 }
 size_t PasswordBook::count() const { std::scoped_lock lock(mutex_); return entries_.size(); }
 std::vector<Password> PasswordBook::snapshot() const {std::scoped_lock lock(mutex_);return entries_;}
@@ -92,69 +98,138 @@ static PasswordChanges classify(const std::vector<Password>& entries,const std::
     return changes;
 }
 PasswordImport PasswordBook::preview(const std::vector<std::wstring>& values) const {std::scoped_lock lock(mutex_);return classify(entries_,values).counts;}
+static void extractHints(const std::wstring& text,const std::function<void(const std::wstring&)>& append) {
+    static const wchar_t* const keywords[]={L"解压密码",L"密码",L"解压码",L"提取码",L"密钥",L"口令",L"password",L"passwd",L"pwd",L"pass",L"pw",L"key"};
+    auto isSep=[](wchar_t c){return iswspace(c)||c==L':'||c==L'：'||c==L'='||c==L'.'||c==L'_'||c==L'-';};
+    auto isStop=[](wchar_t c){return iswspace(c)||c==L'['||c==L']'||c==L'【'||c==L'】'||c==L'('||c==L')'||c==L'（'||c==L'）'||c==L','||c==L'，'||c==L';'||c==L'；';};
+    for(size_t i=0;i<text.size();){
+        size_t matched=0;
+        for(const wchar_t* kw:keywords){
+            size_t len=0;while(kw[len])++len;
+            if(i+len>text.size())continue;
+            bool ok=true;
+            for(size_t j=0;j<len;++j){if(towlower(text[i+j])!=kw[j]){ok=false;break;}}
+            if(ok){matched=len;break;}
+        }
+        if(!matched){++i;continue;}
+        size_t p=i+matched;
+        while(p<text.size()&&isSep(text[p]))++p;
+        size_t start=p;
+        while(p<text.size()&&!isStop(text[p]))++p;
+        if(p>start){append(text.substr(start,p-start));i=p;}
+        else i+=matched;
+    }
+}
 PasswordImport PasswordBook::add(const std::vector<std::wstring>& values) {
-    std::scoped_lock lock(mutex_);
-    auto previous=entries_.size();
-    auto changes=classify(entries_,values);
-    for(auto& value:changes.additions)entries_.push_back({std::move(value),0,0,{}});
-    if(changes.counts.added){try{saveLocked();}catch(...){entries_.resize(previous);throw;}}
+    PasswordChanges changes;
+    uint64_t targetVersion=0;
+    std::string plaintext;
+    {
+        std::scoped_lock lock(mutex_);
+        changes=classify(entries_,values);
+        if(!changes.counts.added) return changes.counts;
+        for(const auto& value:changes.additions) entries_.push_back({value,0,0,{}});
+        targetVersion=++version_;
+        plaintext=serializeEntries(entries_);
+    }
+    try {
+        persistSnapshot(targetVersion,plaintext);
+    } catch(...) {
+        std::unordered_set<std::wstring> added(changes.additions.begin(),changes.additions.end());
+        std::scoped_lock lock(mutex_);
+        entries_.erase(std::remove_if(entries_.begin(),entries_.end(),[&](const Password& p){
+            return p.uses==0&&p.last==0&&p.directory.empty()&&added.contains(p.value);
+        }),entries_.end());
+        ++version_;
+        throw;
+    }
     return changes.counts;
 }
 void PasswordBook::success(const std::wstring& value,const fs::path& file) {
     if(value.empty()) return;
-    std::scoped_lock lock(mutex_);
-    auto it=std::find_if(entries_.begin(),entries_.end(),[&](const auto& p){return p.value==value;});
-    if(it==entries_.end()) {entries_.push_back({value,0,0,{}});it=entries_.end()-1;}
-    ++it->uses; it->last=uint64_t(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
-    it->directory=lower(fs::absolute(file).parent_path().wstring()); saveLocked();
+    auto directory=lower(fs::absolute(file).parent_path().wstring());
+    auto now=uint64_t(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
+    uint64_t targetVersion=0;
+    std::string plaintext;
+    {
+        std::scoped_lock lock(mutex_);
+        auto it=std::find_if(entries_.begin(),entries_.end(),[&](const auto& p){return p.value==value;});
+        if(it==entries_.end()) {entries_.push_back({value,0,0,{}});it=entries_.end()-1;}
+        ++it->uses; it->last=now;
+        it->directory=std::move(directory);
+        targetVersion=++version_;
+        plaintext=serializeEntries(entries_);
+    }
+    persistSnapshot(targetVersion,plaintext);
+}
+std::vector<std::wstring> PasswordBook::directoryHints(const fs::path& file) const {
+    static constexpr std::array<const wchar_t*,5> kHintNames={L"password.txt",L"密码.txt",L"解压密码.txt",L"说明.txt",L"readme.txt"};
+    static constexpr size_t kMaxHintCacheEntries=64;
+    const auto parentDir=file.parent_path();
+    const auto dirKey=lower(fs::absolute(file).parent_path().lexically_normal().wstring());
+    std::array<HintFileMeta,5> meta{};
+    for(size_t i=0;i<kHintNames.size();++i){
+        const auto p=parentDir/kHintNames[i];
+        std::error_code error;
+        if(!fs::is_regular_file(p,error)||error) continue;
+        meta[i].exists=true;
+        meta[i].size=fs::file_size(p,error);
+        if(error){meta[i]={};continue;}
+        meta[i].writeTime=fs::last_write_time(p,error);
+        if(error){meta[i]={};continue;}
+    }
+    {
+        std::scoped_lock lock(hintCacheMutex_);
+        if(auto it=hintCache_.find(dirKey);it!=hintCache_.end()&&it->second.files==meta){
+            it->second.lastUsed=++hintCacheClock_;
+            hintCacheHits_.fetch_add(1,std::memory_order_relaxed);
+            return it->second.hints;
+        }
+    }
+    std::vector<std::wstring> dirHints;
+    std::unordered_set<std::wstring> seen;
+    auto append=[&](const std::wstring& value){if(!value.empty()&&seen.insert(value).second)dirHints.push_back(value);};
+    bool cacheable=true;
+    for(size_t i=0;i<kHintNames.size();++i){
+        if(!meta[i].exists) continue;
+        std::wstring n(kHintNames[i]);
+        bool isNote=(n==L"说明.txt"||n==L"readme.txt");
+        bool rawLines=!isNote;
+        bool allowAcp=isNote||n==L"解压密码.txt";
+        try{
+            hintFileReads_.fetch_add(1,std::memory_order_relaxed);
+            auto w=readPasswordText(parentDir/kHintNames[i],65536,allowAcp);
+            extractHints(w,append);
+            if(rawLines)for(const auto& line:splitLines(w))append(line);
+        }catch(const std::exception&){
+            cacheable=false;
+            /* Optional local hints must not block the archive. */
+        }
+    }
+    if(cacheable){
+        std::scoped_lock lock(hintCacheMutex_);
+        if(hintCache_.size()>=kMaxHintCacheEntries&&!hintCache_.contains(dirKey)){
+            auto oldest=std::min_element(hintCache_.begin(),hintCache_.end(),[](const auto& a,const auto& b){
+                return a.second.lastUsed<b.second.lastUsed;
+            });
+            if(oldest!=hintCache_.end()) hintCache_.erase(oldest);
+        }
+        hintCache_[dirKey]=DirectoryHintCache{meta,dirHints,++hintCacheClock_};
+    }
+    return dirHints;
 }
 std::vector<std::wstring> PasswordBook::ranked(const fs::path& file,const std::wstring& preferred) const {
+    rankedCalls_.fetch_add(1,std::memory_order_relaxed);
     std::vector<std::wstring> out;std::unordered_set<std::wstring> seen;
     auto append=[&](const std::wstring& value){if(!value.empty()&&seen.insert(value).second)out.push_back(value);};
     append(preferred);
-    auto hint=[&](const std::wstring& text) {
-        static const wchar_t* const keywords[]={L"解压密码",L"密码",L"解压码",L"提取码",L"密钥",L"口令",L"password",L"passwd",L"pwd",L"pass",L"pw",L"key"};
-        auto isSep=[](wchar_t c){return iswspace(c)||c==L':'||c==L'：'||c==L'='||c==L'.'||c==L'_'||c==L'-';};
-        auto isStop=[](wchar_t c){return iswspace(c)||c==L'['||c==L']'||c==L'【'||c==L'】'||c==L'('||c==L')'||c==L'（'||c==L'）'||c==L','||c==L'，'||c==L';'||c==L'；';};
-        for(size_t i=0;i<text.size();){
-            size_t matched=0;
-            for(const wchar_t* kw:keywords){
-                size_t len=0;while(kw[len])++len;
-                if(i+len>text.size())continue;
-                bool ok=true;
-                for(size_t j=0;j<len;++j){if(towlower(text[i+j])!=kw[j]){ok=false;break;}}
-                if(ok){matched=len;break;}
-            }
-            if(!matched){++i;continue;}
-            size_t p=i+matched;
-            while(p<text.size()&&isSep(text[p]))++p;
-            size_t start=p;
-            while(p<text.size()&&!isStop(text[p]))++p;
-            if(p>start){append(text.substr(start,p-start));i=p;}
-            else i+=matched;
-        }
-    };
-    hint(filenameHint(file));hint(file.stem().wstring());
+    extractHints(filenameHint(file),append);extractHints(file.stem().wstring(),append);
     if(file.has_parent_path()){
         auto parentName=file.parent_path().filename().wstring();
         if(parentName.find(L"密码")!=std::wstring::npos||parentName.find(L"解压码")!=std::wstring::npos||parentName.find(L"提取码")!=std::wstring::npos)
-            hint(parentName);
+            extractHints(parentName,append);
     }
-    std::unordered_set<std::wstring> readHints;
-    auto tryHintFile=[&](const fs::path& p,bool rawLines,bool allowAcp){
-        auto key=lower(p.filename().wstring());
-        if(!readHints.insert(key).second)return;
-        std::error_code error;if(!fs::is_regular_file(p,error))return;
-        try{
-            auto w=readPasswordText(p,65536,allowAcp);hint(w);
-            if(rawLines)for(const auto& line:splitLines(w))append(line);
-        }catch(const std::exception&){/* Optional local hints must not block the archive. */}
-    };
-    for(const auto* name:{L"password.txt",L"密码.txt",L"解压密码.txt",L"说明.txt",L"readme.txt"}){
-        std::wstring n(name);
-        bool isNote=(n==L"说明.txt"||n==L"readme.txt");
-        tryHintFile(file.parent_path()/name,!isNote,isNote||n==L"解压密码.txt");
-    }
+    for(const auto& h:directoryHints(file)) append(h);
     auto items=snapshot();
     auto directory=lower(fs::absolute(file).parent_path().wstring());
     std::stable_sort(items.begin(),items.end(),[&](const auto& a,const auto& b){
