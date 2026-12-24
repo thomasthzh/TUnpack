@@ -10,7 +10,7 @@ index 652b5b6..d910e8b 100644
  
  #include "bitformat.hpp"
  #include "bittypes.hpp"
-@@ -82,9 +83,27 @@ class Bit7zLibrary final {
+@@ -82,9 +83,31 @@ class Bit7zLibrary final {
           */
          void setLargePageMode();
  
