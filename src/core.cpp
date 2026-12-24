@@ -276,11 +276,17 @@ static uint64_t missingSevenZipBytes(const Input& input) {
     auto layout=sevenZipLayout(input);
     return layout&&layout->end>input.size?layout->end-input.size:0;
 }
-static std::unique_ptr<Opened> selectArchive(Bit7zLibrary& lib,const Input& raw,const std::vector<std::wstring>& passwords,
+using PasswordSupplier = std::function<std::vector<std::wstring>()>;
+static std::unique_ptr<Opened> selectArchive(Bit7zLibrary& lib,const Input& raw,const PasswordSupplier& passwordSupplier,
                                           const Progress& progress,bool deep,Result& result,std::wstring& used,bool metadataOnly=false) {
     std::string lastError;
     std::string incomplete;
     bool encodingIssue=false;
+    std::optional<std::vector<std::wstring>> cachedPasswords;
+    auto loadPasswords=[&]()->const std::vector<std::wstring>& {
+        if(!cachedPasswords) cachedPasswords=passwordSupplier?passwordSupplier():std::vector<std::wstring>{L""};
+        return *cachedPasswords;
+    };
     auto tryInputs=[&](const std::vector<Input>& inputs)->std::unique_ptr<Opened> {
         for(const auto& input:inputs) {
             auto kind=signature(input);
@@ -364,13 +370,23 @@ static std::unique_ptr<Opened> selectArchive(Bit7zLibrary& lib,const Input& raw,
                 return {};
             };
             if(kind!=L"zip"){
-                auto all=zipPasswordCandidates(input,passwords,progress);
-                if(metadataOnly||all.size()<=5){
+                if(!encryptedHeader){
+                    if(auto opened=tryCandidates({{L"",L""}},false))return opened;
+                    if(stopInput)continue;
+                    if(!encryptedHeader&&result.status!=L"password_required"&&!input.recoveryPrefix&&!input.headerPatched)continue;
+                }
+                const auto& passwords=loadPasswords();
+                std::vector<std::wstring> remaining;
+                remaining.reserve(passwords.size());
+                for(const auto& value:passwords)if(!value.empty())remaining.push_back(value);
+                if(remaining.empty())continue;
+                auto all=zipPasswordCandidates(input,remaining,progress);
+                if(metadataOnly||all.size()<=4){
                     if(auto opened=tryCandidates(all,false))return opened;
                     continue;
                 }
-                // Try empty + top 2 priority candidates serially; parallelize bulk tail for 7z/RAR.
-                size_t serialCount=std::min<size_t>(3,all.size());
+                // Try top 2 priority candidates serially; parallelize bulk tail for 7z/RAR.
+                size_t serialCount=std::min<size_t>(2,all.size());
                 std::vector<PasswordCandidate> head(all.begin(),all.begin()+ptrdiff_t(serialCount));
                 if(auto opened=tryCandidates(head,false))return opened;
                 if(stopInput||serialCount>=all.size())continue;
@@ -451,9 +467,10 @@ static std::unique_ptr<Opened> selectArchive(Bit7zLibrary& lib,const Input& raw,
                 }
                 continue;
             }
-            // Opening ZIP metadata needs no key. Keep expensive prechecks lazy.
+            // Opening ZIP metadata needs no key. Keep expensive prechecks and ranking lazy.
             if(auto opened=tryCandidates({{L"",L""}},false))return opened;
             if(stopInput)continue;
+            const auto& passwords=loadPasswords();
             std::vector<std::wstring> remaining;for(const auto& value:passwords)if(!value.empty())remaining.push_back(value);
             size_t prefix=priorityAllowed?std::min<size_t>(4,remaining.size()):0;
             if(prefix){
@@ -523,7 +540,7 @@ Result Engine::list(const std::vector<fs::path>& files,const Options& options,co
         if(!options.volumesResolved&&files.size()==1)paths=resolveVolumes(files.front(),progress);
         Input raw(paths);
         std::wstring used;
-        auto opened=selectArchive(library_,raw,passwords_.ranked(raw.path,options.password),progress,options.deep,result,used,true);
+        auto opened=selectArchive(library_,raw,[&]{return passwords_.ranked(raw.path,options.password);},progress,options.deep,result,used,true);
         if(opened->source.missingVolume){result.status=L"missing_volume";result.note=L"已识别为 7z 续卷，缺少前部 "+std::to_wstring(opened->source.recoveryPrefix)+L" 字节。请补齐首卷，原文件保留。";return result;}
         const auto& reader=*opened->reader;
         result.entries.reserve(reader.itemsCount());
@@ -549,7 +566,7 @@ Result Engine::inspectInput(const std::vector<fs::path>& files,const Options& op
         std::vector<fs::path> paths=files;
         if(!volumesResolved&&files.size()==1){try{paths=resolveVolumes(files.front(),progress);}catch(const std::exception& e){if(!std::string(e.what()).starts_with("Missing first"))throw;missingFirst=true;}}
         Input raw(paths);
-        std::wstring used; auto opened=selectArchive(library_,raw,passwords_.ranked(raw.path,options.password),progress,options.deep,result,used,!options.verifyData);
+        std::wstring used; auto opened=selectArchive(library_,raw,[&]{return passwords_.ranked(raw.path,options.password);},progress,options.deep,result,used,!options.verifyData);
         if(opened->source.missingVolume){result.status=L"missing_volume";result.note=L"已识别为 7z 续卷，缺少前部 "+std::to_wstring(opened->source.recoveryPrefix)+L" 字节。请补齐首卷，原文件保留。";return result;}
         result.archives=1;
         for(const auto& item:*opened->reader) result.bytes+=item.size();
@@ -847,9 +864,12 @@ void Engine::extractOne(const std::vector<fs::path>& files,const Options& option
     // Recursive failures already carry the failing inner archive's context.
     try{
         Input raw(files.size()==1&&!options.volumesResolved?resolveVolumes(files.front(),progress):files);
-        auto ranked=passwords_.ranked(raw.path,!options.password.empty()?options.password:preferred);
-        if(options.smartBruteforce)appendSmartBruteforce(raw.path,ranked);
-        opened=selectArchive(library_,raw,ranked,progress,options.deep,current,used);
+        const auto& preferredPassword=!options.password.empty()?options.password:preferred;
+        opened=selectArchive(library_,raw,[&]{
+            auto ranked=passwords_.ranked(raw.path,preferredPassword);
+            if(options.smartBruteforce)appendSmartBruteforce(raw.path,ranked);
+            return ranked;
+        },progress,options.deep,current,used);
         if(opened->source.missingVolume)throw std::runtime_error("Missing first volume; only continuation metadata is present");
         if(documentContainer(*opened->reader)) {
             if(depth)return;
@@ -986,7 +1006,7 @@ Result Engine::restore(const std::vector<fs::path>& files,const Options& options
     Result result;
     try {
         Input raw(files.size()==1&&!options.volumesResolved?resolveVolumes(files.front(),progress):files);
-        std::wstring used; auto opened=selectArchive(library_,raw,passwords_.ranked(raw.path,options.password),progress,options.deep,result,used,true);
+        std::wstring used; auto opened=selectArchive(library_,raw,[&]{return passwords_.ranked(raw.path,options.password);},progress,options.deep,result,used,true);
         if(opened->source.missingVolume)throw std::runtime_error("Missing first volume; cannot restore incomplete data");
         auto parent=options.output.empty()?raw.path.parent_path():options.output;
         fs::create_directories(parent);

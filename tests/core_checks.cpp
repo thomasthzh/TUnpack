@@ -17,6 +17,18 @@ int wmain(int argc,wchar_t** argv){
         auto headerArchive=lu::uniquePath(source.parent_path()/L"metadata-only.7z");
         const std::wstring samplePassword=L"public-regression-password";
         book.add({samplePassword});
+        auto plainZip=lu::uniquePath(source.parent_path()/L"plain-lazy.zip");
+        auto plain7z=lu::uniquePath(source.parent_path()/L"plain-lazy.7z");
+        if(!engine.compress({source},plainZip,L"").ok||!engine.compress({source},plain7z,L"").ok)throw std::runtime_error("Cannot create unencrypted lazy-ranking fixtures");
+        auto rankedBefore=book.rankedCalls();
+        for(const auto& plain:{plainZip,plain7z}){
+            if(!engine.list({plain},options).ok)throw std::runtime_error("Unencrypted list failed");
+            if(!engine.inspect({plain},options).ok)throw std::runtime_error("Unencrypted inspect failed");
+            auto extractOpts=options;extractOpts.recursive=false;
+            if(!engine.extract({plain},extractOpts).ok)throw std::runtime_error("Unencrypted extract failed");
+            if(!engine.restore({plain},options).ok)throw std::runtime_error("Unencrypted restore failed");
+        }
+        if(book.rankedCalls()!=rankedBefore)throw std::runtime_error("Unencrypted archive operations invoked PasswordBook::ranked()");
         if(!engine.compress({source},headerArchive,samplePassword).ok)throw std::runtime_error("Cannot create header encrypted fixture");
         auto metadata=engine.inspect({headerArchive},options,[](std::wstring phase,uint64_t,uint64_t,lu::ProgressUnit){return phase!=L"快速验证密码";});
         if(!metadata.ok||!metadata.encrypted||metadata.attempts!=1)throw std::runtime_error("Encrypted header metadata triggered redundant body decoding");
