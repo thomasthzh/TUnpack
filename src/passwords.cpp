@@ -7,6 +7,7 @@
 #include <cwctype>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -22,16 +23,49 @@ std::vector<std::wstring> splitLines(const std::wstring& text) {
     }
     return out;
 }
+static void secureWipe(void* ptr,size_t size) noexcept {
+    if(!ptr||!size) return;
+    volatile unsigned char* p=static_cast<volatile unsigned char*>(ptr);
+    for(size_t i=0;i<size;++i) p[i]=0;
+}
+struct ScopedWipeString {
+    std::string& value;
+    explicit ScopedWipeString(std::string& s) noexcept : value(s) {}
+    void wipeNow() noexcept { secureWipe(value.data(),value.size()); value.clear(); }
+    ~ScopedWipeString() noexcept { wipeNow(); }
+    ScopedWipeString(const ScopedWipeString&)=delete;
+    ScopedWipeString& operator=(const ScopedWipeString&)=delete;
+};
+struct ScopedLocalFree {
+    BYTE* ptr=nullptr;
+    size_t wipeSize=0;
+    ScopedLocalFree(BYTE* p,size_t wipe=0) noexcept : ptr(p), wipeSize(wipe) {}
+    void releaseNow() noexcept {
+        if(!ptr) return;
+        if(wipeSize) secureWipe(ptr,wipeSize);
+        LocalFree(ptr);
+        ptr=nullptr;
+        wipeSize=0;
+    }
+    ~ScopedLocalFree() noexcept { releaseNow(); }
+    ScopedLocalFree(const ScopedLocalFree&)=delete;
+    ScopedLocalFree& operator=(const ScopedLocalFree&)=delete;
+};
 using storage::put64;using storage::get64;using storage::putString;using storage::getString;
 PasswordBook::PasswordBook(fs::path file) : file_(std::move(file)) {
     if(file_.empty())file_=storage::dataPath(L"passwords.dpapi");
     if(!fs::exists(file_)) return;
     std::ifstream input(file_,std::ios::binary);
     std::vector<char> encrypted((std::istreambuf_iterator<char>(input)),{});
+    if(encrypted.size()>std::numeric_limits<DWORD>::max())
+        throw std::runtime_error("Encrypted password database exceeds maximum supported size");
     DATA_BLOB source{DWORD(encrypted.size()),reinterpret_cast<BYTE*>(encrypted.data())}, clear{};
     if(!CryptUnprotectData(&source,nullptr,nullptr,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&clear))
         throw std::runtime_error("Cannot unlock password database with this Windows account");
-    std::string data(reinterpret_cast<char*>(clear.pbData),clear.cbData); LocalFree(clear.pbData);
+    ScopedLocalFree clearGuard(clear.pbData,clear.cbData);
+    std::string data(reinterpret_cast<char*>(clear.pbData),clear.cbData);
+    ScopedWipeString dataGuard(data);
+    clearGuard.releaseNow();
     size_t pos=0; auto count=get64(data,pos);
     for(uint64_t i=0;i<count;++i) {
         Password p; p.value=getString(data,pos); p.uses=get64(data,pos); p.last=get64(data,pos); p.directory=getString(data,pos);
@@ -43,15 +77,19 @@ static std::string serializeEntries(const std::vector<Password>& entries) {
     for(const auto& p:entries) { putString(data,p.value); put64(data,p.uses); put64(data,p.last); putString(data,p.directory); }
     return data;
 }
-void PasswordBook::persistSnapshot(uint64_t targetVersion,const std::string& plaintext) {
-    std::scoped_lock saveLock(saveMutex_);
-    if(persistedVersion_>=targetVersion) return;
-    DATA_BLOB source{DWORD(plaintext.size()),reinterpret_cast<BYTE*>(const_cast<char*>(plaintext.data()))}, encrypted{};
+void PasswordBook::persistEntries(const std::vector<Password>& entries) const {
+    std::string plaintext=serializeEntries(entries);
+    ScopedWipeString plaintextGuard(plaintext);
+    if(plaintext.size()>std::numeric_limits<DWORD>::max())
+        throw std::runtime_error("Password database exceeds maximum supported size");
+    DATA_BLOB source{DWORD(plaintext.size()),reinterpret_cast<BYTE*>(plaintext.data())}, encrypted{};
     if(!CryptProtectData(&source,L"T解压密码本",nullptr,nullptr,nullptr,CRYPTPROTECT_UI_FORBIDDEN,&encrypted))
         throw std::runtime_error("Cannot save password database");
-    std::string bytes(reinterpret_cast<char*>(encrypted.pbData),encrypted.cbData);LocalFree(encrypted.pbData);
+    ScopedLocalFree encryptedGuard(encrypted.pbData,0);
+    plaintextGuard.wipeNow();
+    std::string bytes(reinterpret_cast<char*>(encrypted.pbData),encrypted.cbData);
+    encryptedGuard.releaseNow();
     storage::atomicWrite(file_,bytes);
-    persistedVersion_=targetVersion;
 }
 size_t PasswordBook::count() const { std::scoped_lock lock(mutex_); return entries_.size(); }
 std::vector<Password> PasswordBook::snapshot() const {std::scoped_lock lock(mutex_);return entries_;}
@@ -121,27 +159,20 @@ static void extractHints(const std::wstring& text,const std::function<void(const
     }
 }
 PasswordImport PasswordBook::add(const std::vector<std::wstring>& values) {
-    PasswordChanges changes;
-    uint64_t targetVersion=0;
-    std::string plaintext;
+    std::scoped_lock saveLock(saveMutex_);
+    std::vector<Password> nextEntries;
     {
         std::scoped_lock lock(mutex_);
-        changes=classify(entries_,values);
-        if(!changes.counts.added) return changes.counts;
-        for(const auto& value:changes.additions) entries_.push_back({value,0,0,{}});
-        targetVersion=++version_;
-        plaintext=serializeEntries(entries_);
+        nextEntries=entries_;
     }
-    try {
-        persistSnapshot(targetVersion,plaintext);
-    } catch(...) {
-        std::unordered_set<std::wstring> added(changes.additions.begin(),changes.additions.end());
+    auto changes=classify(nextEntries,values);
+    if(!changes.counts.added) return changes.counts;
+    nextEntries.reserve(nextEntries.size()+changes.additions.size());
+    for(const auto& value:changes.additions) nextEntries.push_back({value,0,0,{}});
+    persistEntries(nextEntries);
+    {
         std::scoped_lock lock(mutex_);
-        entries_.erase(std::remove_if(entries_.begin(),entries_.end(),[&](const Password& p){
-            return p.uses==0&&p.last==0&&p.directory.empty()&&added.contains(p.value);
-        }),entries_.end());
-        ++version_;
-        throw;
+        entries_=std::move(nextEntries);
     }
     return changes.counts;
 }
@@ -149,35 +180,42 @@ void PasswordBook::success(const std::wstring& value,const fs::path& file) {
     if(value.empty()) return;
     auto directory=lower(fs::absolute(file).parent_path().wstring());
     auto now=uint64_t(std::chrono::system_clock::to_time_t(std::chrono::system_clock::now()));
-    uint64_t targetVersion=0;
-    std::string plaintext;
+    std::scoped_lock saveLock(saveMutex_);
+    std::vector<Password> nextEntries;
     {
         std::scoped_lock lock(mutex_);
-        auto it=std::find_if(entries_.begin(),entries_.end(),[&](const auto& p){return p.value==value;});
-        if(it==entries_.end()) {entries_.push_back({value,0,0,{}});it=entries_.end()-1;}
-        ++it->uses; it->last=now;
-        it->directory=std::move(directory);
-        targetVersion=++version_;
-        plaintext=serializeEntries(entries_);
+        nextEntries=entries_;
     }
-    persistSnapshot(targetVersion,plaintext);
+    auto it=std::find_if(nextEntries.begin(),nextEntries.end(),[&](const auto& p){return p.value==value;});
+    if(it==nextEntries.end()) {nextEntries.push_back({value,0,0,{}});it=nextEntries.end()-1;}
+    ++it->uses; it->last=now;
+    it->directory=std::move(directory);
+    persistEntries(nextEntries);
+    {
+        std::scoped_lock lock(mutex_);
+        entries_=std::move(nextEntries);
+    }
 }
 std::vector<std::wstring> PasswordBook::directoryHints(const fs::path& file) const {
     static constexpr std::array<const wchar_t*,5> kHintNames={L"password.txt",L"密码.txt",L"解压密码.txt",L"说明.txt",L"readme.txt"};
     static constexpr size_t kMaxHintCacheEntries=64;
     const auto parentDir=file.parent_path();
-    const auto dirKey=lower(fs::absolute(file).parent_path().lexically_normal().wstring());
-    std::array<HintFileMeta,5> meta{};
-    for(size_t i=0;i<kHintNames.size();++i){
-        const auto p=parentDir/kHintNames[i];
-        std::error_code error;
-        if(!fs::is_regular_file(p,error)||error) continue;
-        meta[i].exists=true;
-        meta[i].size=fs::file_size(p,error);
-        if(error){meta[i]={};continue;}
-        meta[i].writeTime=fs::last_write_time(p,error);
-        if(error){meta[i]={};continue;}
-    }
+    const auto dirKey=fs::absolute(file).parent_path().lexically_normal().wstring();
+    auto collectMeta=[&]{
+        std::array<HintFileMeta,5> out{};
+        for(size_t i=0;i<kHintNames.size();++i){
+            const auto p=parentDir/kHintNames[i];
+            std::error_code error;
+            if(!fs::is_regular_file(p,error)||error) continue;
+            out[i].exists=true;
+            out[i].size=fs::file_size(p,error);
+            if(error){out[i]={};continue;}
+            out[i].writeTime=fs::last_write_time(p,error);
+            if(error){out[i]={};continue;}
+        }
+        return out;
+    };
+    const auto meta=collectMeta();
     {
         std::scoped_lock lock(hintCacheMutex_);
         if(auto it=hintCache_.find(dirKey);it!=hintCache_.end()&&it->second.files==meta){
@@ -206,7 +244,7 @@ std::vector<std::wstring> PasswordBook::directoryHints(const fs::path& file) con
             /* Optional local hints must not block the archive. */
         }
     }
-    if(cacheable){
+    if(cacheable&&collectMeta()==meta){
         std::scoped_lock lock(hintCacheMutex_);
         if(hintCache_.size()>=kMaxHintCacheEntries&&!hintCache_.contains(dirKey)){
             auto oldest=std::min_element(hintCache_.begin(),hintCache_.end(),[](const auto& a,const auto& b){

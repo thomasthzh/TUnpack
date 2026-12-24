@@ -373,7 +373,7 @@ static std::unique_ptr<Opened> selectArchive(Bit7zLibrary& lib,const Input& raw,
                 if(!encryptedHeader){
                     if(auto opened=tryCandidates({{L"",L""}},false))return opened;
                     if(stopInput)continue;
-                    if(!encryptedHeader&&result.status!=L"password_required")continue;
+                    if(!encryptedHeader&&result.status!=L"password_required"&&!input.recoveryPrefix&&!input.headerPatched)continue;
                 }
                 const auto& passwords=loadPasswords();
                 std::vector<std::wstring> remaining;

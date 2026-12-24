@@ -28,8 +28,6 @@ class PasswordBook {
     };
     fs::path file_;
     std::vector<Password> entries_;
-    uint64_t version_=0;
-    uint64_t persistedVersion_=0;
     mutable std::mutex mutex_;
     mutable std::mutex saveMutex_;
     mutable std::mutex hintCacheMutex_;
@@ -38,7 +36,7 @@ class PasswordBook {
     mutable std::atomic<uint64_t> rankedCalls_{0};
     mutable std::atomic<uint64_t> hintFileReads_{0};
     mutable std::atomic<uint64_t> hintCacheHits_{0};
-    void persistSnapshot(uint64_t targetVersion,const std::string& plaintext);
+    void persistEntries(const std::vector<Password>& entries) const;
     std::vector<std::wstring> directoryHints(const fs::path& file) const;
 public:
     explicit PasswordBook(fs::path file={});

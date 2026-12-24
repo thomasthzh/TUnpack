@@ -237,6 +237,26 @@ int wmain(int argc,wchar_t** argv){
         }
         std::cout<<"8-worker PasswordBook reader ops: "<<readOps.load()<<", max snapshot+preview us: "<<maxReadUs.load()<<'\n';
     });
+    if(argc>1)check("Failed PasswordBook writes never leak uncommitted state or diverge from disk",[&]{
+        auto folder=uniquePath(fs::path(argv[1])/L"password-tx-rollback");fs::create_directories(folder);
+        auto file=folder/L"isolated.dpapi";
+        PasswordBook book(file);
+        book.add({L"seed-key"});
+        auto lock=CreateFileW(file.c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+        require(lock!=INVALID_HANDLE_VALUE,"cannot lock isolated fixture");
+        bool addFailed=false,successFailed=false;
+        try{book.add({L"failed-add-key"});}catch(const std::exception&){addFailed=true;}
+        try{book.success(L"failed-success-key",folder/L"a.7z");}catch(const std::exception&){successFailed=true;}
+        try{book.success(L"seed-key",folder/L"a.7z");}catch(const std::exception&){}
+        CloseHandle(lock);
+        require(addFailed&&successFailed&&book.count()==1,"failed write mutated committed state");
+        require(book.snapshot()[0].value==L"seed-key"&&book.snapshot()[0].uses==0,"failed success mutated existing entry");
+        require(book.add({L"committed-y"}).added==1,"subsequent write failed");
+        PasswordBook reloaded(file);
+        require(reloaded.count()==2,"unexpected entry count on disk");
+        auto snap=reloaded.snapshot();
+        require(snap[0].value==L"seed-key"&&snap[0].uses==0&&snap[1].value==L"committed-y","failed write leaked onto disk");
+    });
     std::cout<<passed<<'/'<<total<<" UI model checks passed; no windows created.\n";
     return passed==total?0:1;
 }
