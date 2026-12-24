@@ -15,8 +15,10 @@
   <link rel="canonical" href="https://tunpack.thomasthzh.top/">
   <link rel="icon" href="assets/mark.svg" type="image/svg+xml">
   <link rel="stylesheet" href="styles.css?v=20261126-1">
+  <link rel="stylesheet" href="lab.css?v=20261225">
   <script src="player.js?v=20261126-1" defer></script>
   <script src="download.js?v=20261126-1" defer></script>
+  <script src="lab.js?v=20261225" defer></script>
   <title>T解压 v1.0.0 · 看内容，不看后缀。</title>
 </head>
 <body>
@@ -69,6 +71,56 @@
       <div class="continuity"><p><strong>中途有事，也接得住。</strong>完成当前项后暂停，或下次打开恢复队列。失败内层可独立准备重试，保留外层记录和已解内容。</p><a href="https://github.com/thomasthzh/TUnpack#readme">查看完整使用说明 <span aria-hidden="true">↗</span></a></div>
     </section>
 
+    <section class="xray-lab wrap" id="lab" aria-labelledby="lab-title">
+      <div class="section-heading">
+        <h2 id="lab-title">先看魔数，<br><span>再解真相。</span></h2>
+        <p>点选下方伪装样本，检查真实文件头字节（Magic Bytes）、跨目录分卷匹配与回收站安全开关（纯浏览器本地演示）。</p>
+      </div>
+      <div class="xray-samples" role="group" aria-label="选择伪装样本">
+        <button type="button" class="xray-sample is-active" data-xray-id="mp4">
+          <strong>travel_vlog_2026.mp4</strong>
+          <span>伪装 MP4 后缀 · 实为 ZIP64 加密 3 分卷</span>
+        </button>
+        <button type="button" class="xray-sample" data-xray-id="z7">
+          <strong>backup_bundle.dat.001</strong>
+          <span>改名 .dat 分卷 · 实为 7z 头部加密 4 卷</span>
+        </button>
+        <button type="button" class="xray-sample" data-xray-id="rar">
+          <strong>lecture_slides.png</strong>
+          <span>伪装 PNG 后缀 · 实为 RAR5 单卷包</span>
+        </button>
+      </div>
+      <div class="xray-console">
+        <div class="xray-head">
+          <span id="xray-filename">travel_vlog_2026.mp4</span>
+          <span class="xray-badge" id="xray-badge">伪装后缀已识破</span>
+        </div>
+        <div class="xray-body">
+          <div class="xray-hex">
+            <span class="xray-hex-label">HEADER MAGIC BYTES (FIRST 48 BYTES)</span>
+            <pre id="xray-hex-pre"></pre>
+            <div class="xray-controls">
+              <button type="button" class="xray-run-btn" id="xray-run-btn">运行模拟探测</button>
+              <label class="xray-toggle">
+                <input type="checkbox" id="xray-recycle-chk" checked>
+                <span>全部成功后移入回收站</span>
+              </label>
+            </div>
+            <div class="xray-log" id="xray-log" role="status" aria-live="polite"></div>
+          </div>
+          <div class="xray-verdict">
+            <span class="xray-hex-label">ENGINE VERDICT (DEMO)</span>
+            <div class="xray-kv">
+              <div><span>真实格式</span><strong id="xray-format">—</strong></div>
+              <div><span>分卷状态</span><strong id="xray-split">—</strong></div>
+              <div><span>密码策略</span><strong id="xray-pass">—</strong></div>
+              <div><span>输出策略</span><strong id="xray-action">—</strong></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <section class="download wrap" id="download" aria-labelledby="download-title">
       <div class="download-heading"><h2 id="download-title">下载<br><span>T解压。</span></h2><div class="download-action">
         <a id="download-primary" class="button primary" href="https://github.com/thomasthzh/TUnpack/releases/download/v1.0.0/TUnpack-1.0.0-windows-x64.zip">下载 Windows 便携版 <span aria-hidden="true">↓</span></a>
@@ -85,6 +137,6 @@
       <details><summary>首次下载与系统提示</summary><p>此版本尚未进行数字签名，Windows 可能显示来源或信誉提示。请从本页的官方站点或 GitHub Release 下载，并用同页校验文件核对。若系统提示拦截，先核对来源与文件，不必关闭系统防护。当前仅提供 Windows x64 便携版。</p></details>
     </section>
   </main>
-  <footer class="footer wrap"><a class="brand" href="./"><img src="assets/mark.svg" width="27" height="27" alt="">T解压</a><p>轻一点，顺一点。</p><nav aria-label="页脚"><a href="https://github.com/thomasthzh/TUnpack">源代码</a><a href="https://github.com/thomasthzh/TUnpack/issues">反馈问题</a><a href="https://github.com/thomasthzh/TUnpack/blob/main/LICENSE">MIT 许可</a><a href="assets/Fluent-Icons-LICENSE.txt">图标许可</a></nav><div class="footer-bottom"><span>© 2026 T解压 · 免费开源<br>基于 bit7z 与 7-Zip ZS，第三方组件遵循各自许可。</span><a href="assets/hero-cinematic-v100-wide.mp4">下载横幅英雄短片 <span aria-hidden="true">↓</span></a><a href="assets/hero-cinematic-v100-portrait.mp4">下载竖幅英雄短片 <span aria-hidden="true">↓</span></a></div></footer>
+  <footer class="footer wrap"><a class="brand" href="./"><img src="assets/mark.svg" width="27" height="27" alt="">T解压</a><p>轻一点，顺一点。</p><nav aria-label="页脚"><a href="https://github.com/thomasthzh/TUnpack">源代码</a><a href="https://github.com/thomasthzh/TUnpack/issues">反馈问题</a><a href="https://github.com/thomasthzh/TUnpack/blob/main/LICENSE">MIT 许可</a><a href="https://profile.thomasthzh.top/">Thomas 主页 ↗</a></nav><div class="footer-bottom"><span>© 2026 T解压 · 免费开源<br>基于 bit7z 与 7-Zip ZS，第三方组件遵循各自许可。</span><a href="assets/hero-cinematic-v100-wide.mp4">下载横幅英雄短片 <span aria-hidden="true">↓</span></a><a href="assets/hero-cinematic-v100-portrait.mp4">下载竖幅英雄短片 <span aria-hidden="true">↓</span></a></div></footer>
 </body>
 </html>

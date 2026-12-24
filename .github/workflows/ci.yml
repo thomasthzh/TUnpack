@@ -1,0 +1,79 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  native-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Ensure 7-Zip CLI is available
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files\7-Zip\7z.exe")) {
+            choco install 7zip --no-progress -y
+          }
+          & "C:\Program Files\7-Zip\7z.exe" | Select-Object -First 3
+
+      - name: Fetch pinned bit7z and 7-Zip-zstd dependencies
+        shell: pwsh
+        run: python -X utf8 scripts/fetch_deps.py --seven-zip "C:\Program Files\7-Zip\7z.exe"
+
+      - name: Download public archive fixtures
+        shell: pwsh
+        run: python -X utf8 tests/download_fixtures.py
+
+      - name: Configure and build with MSVC
+        shell: pwsh
+        run: |
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --config Release --target TUnpack unpack_cli unpack_checks ui_checks layout_checks resource_checks --parallel
+          $sw.Stop()
+          Write-Host "Build elapsed: $([Math]::Round($sw.Elapsed.TotalSeconds, 2))s"
+
+      - name: Run Windows DPAPI, UI model, layout, and resource tests
+        shell: pwsh
+        run: |
+          $work = Join-Path $env:RUNNER_TEMP "tunpack-ci-data"
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+          $uiExe = "build\bin\Release\ui_checks.exe"
+          if (-not (Test-Path $uiExe)) { $uiExe = "build\bin\ui_checks.exe" }
+          $layoutExe = "build\bin\Release\layout_checks.exe"
+          if (-not (Test-Path $layoutExe)) { $layoutExe = "build\bin\layout_checks.exe" }
+          $resExe = "build\bin\Release\resource_checks.exe"
+          if (-not (Test-Path $resExe)) { $resExe = "build\bin\resource_checks.exe" }
+          $appExe = "build\bin\Release\T解压.exe"
+          if (-not (Test-Path $appExe)) { $appExe = "build\bin\T解压.exe" }
+          & $uiExe $work
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $layoutExe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $resExe $appExe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Windows bit7z encrypted/cancellation core_checks
+        shell: pwsh
+        run: |
+          $coreExe = "build\bin\Release\unpack_checks.exe"
+          if (-not (Test-Path $coreExe)) { $coreExe = "build\bin\unpack_checks.exe" }
+          $src = "tests\fixtures\single_file\clouds.jpg.rar4.rar"
+          $carrier = "tests\fixtures\encrypted\encrypted.rar5.rar"
+          $stage = Join-Path $env:RUNNER_TEMP "tunpack-core-data"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item $src (Join-Path $stage "source.rar") -Force
+          Copy-Item $carrier (Join-Path $stage "carrier.rar") -Force
+          & $coreExe (Join-Path $stage "source.rar") (Join-Path $stage "carrier.rar")
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
