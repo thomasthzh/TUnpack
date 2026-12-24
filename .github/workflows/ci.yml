@@ -59,7 +59,7 @@ jobs:
       - name: Run Windows DPAPI, UI model, layout, and resource tests
         shell: pwsh
         run: |
-          $work = Join-Path $env:RUNNER_TEMP "tunpack-ci-data"
+          $work = Join-Path $PWD "test-data"
           New-Item -ItemType Directory -Force -Path $work | Out-Null
           & "build\bin\ui_checks.exe" $work
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
